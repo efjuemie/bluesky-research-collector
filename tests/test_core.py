@@ -96,9 +96,10 @@ def test_loops_stop(db,second,reason):
 
 def test_nonmonotonic_times(db):
     task=setup_task(db)
-    api=MockAPI([{'posts':[post(1,'2026-11-04T04:01:00Z'),post(2,'2026-11-04T04:02:00Z')],'cursor':'a'}])
-    assert run_task(db,api,task)['reason']=='nonmonotonic_declared_time'
-    assert db.valid_count()==2
+    api=MockAPI([{'posts':[post(1,'2026-11-04T04:01:00Z'),post(2,'2026-11-04T04:02:00Z')],'cursor':'a','hitsTotal':3},{'posts':[post(3,'2026-11-04T04:00:00Z')],'hitsTotal':3}])
+    assert run_task(db,api,task)['state']=='complete_reported'
+    assert db.conn.execute("SELECT count FROM page_warnings WHERE kind='nonmonotonic_declared_time'").fetchone()[0]==1
+    assert db.valid_count()==3
 
 
 def test_budget_global_across_tasks_and_resume(db):
@@ -357,9 +358,10 @@ def test_cross_page_time_reversal_is_audited(db):
     api=MockAPI([{'posts':[post(1,'2026-11-04T04:10:00Z')],'cursor':'a','hitsTotal':2},
                  {'posts':[post(2,'2026-11-04T04:20:00Z')],'hitsTotal':2}])
     result=run_task(db,api,task)
-    assert result['state']=='incomplete'
-    assert result['reason']=='nonmonotonic_declared_time_across_pages'
-    assert db.conn.execute('SELECT anomaly FROM page_audit ORDER BY page_id DESC LIMIT 1').fetchone()[0]==result['reason']
+    assert result['state']=='complete_reported'
+    assert result['reason'] is None
+    assert db.conn.execute('SELECT anomaly FROM page_audit ORDER BY page_id DESC LIMIT 1').fetchone()[0] is None
+    assert db.conn.execute("SELECT count FROM page_warnings WHERE kind='nonmonotonic_declared_time_across_pages'").fetchone()[0]==1
     assert db.valid_count()==2
 
 
@@ -375,7 +377,9 @@ def test_cross_page_reversal_after_restart_uses_immutable_page_boundary(tmp_path
         db.record_page(other,[normalize_post(post(1,'2026-11-04T04:50:00Z'),START,END)],None,1,'other')
     with Store(path) as db:
         result=run_task(db,MockAPI([{'posts':[post(2,'2026-11-04T04:20:00Z')],'hitsTotal':2}]),task)
-        assert result['reason']=='nonmonotonic_declared_time_across_pages'
+        assert result['reason'] is None
+        assert result['state']=='complete_reported'
+        assert db.conn.execute("SELECT count FROM page_warnings WHERE kind='nonmonotonic_declared_time_across_pages'").fetchone()[0]==1
         assert db.conn.execute('SELECT first_created_at,last_created_at FROM page_time_bounds ORDER BY page_id LIMIT 1').fetchone()[:]==('2026-11-04T04:10:00Z','2026-11-04T04:10:00Z')
 
 
@@ -388,7 +392,7 @@ def test_v1_to_v2_schema_migration(tmp_path):
         db.conn.execute('PRAGMA user_version=1')
         db.conn.commit()
     with Store(path) as db:
-        assert db.conn.execute('PRAGMA user_version').fetchone()[0]==4
+        assert db.conn.execute('PRAGMA user_version').fetchone()[0]==5
         assert db.conn.execute('SELECT count(*) FROM page_time_bounds').fetchone()[0]==0
         assert db.valid_count()==1
         assert db.task(task)['cursor']=='a'

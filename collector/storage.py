@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS tasks(task_id INTEGER PRIMARY KEY,run_id INTEGER REFE
 CREATE TABLE IF NOT EXISTS posts(post_uri TEXT PRIMARY KEY,author_did TEXT,created_at_utc TEXT,valid INTEGER,text_valid INTEGER,data_json TEXT NOT NULL,observed_at TEXT);
 CREATE TABLE IF NOT EXISTS post_keyword(post_uri TEXT REFERENCES posts,keyword_id TEXT REFERENCES keywords,first_run INTEGER REFERENCES runs,last_run INTEGER REFERENCES runs,hit_count INTEGER DEFAULT 1,PRIMARY KEY(post_uri,keyword_id));
 CREATE TABLE IF NOT EXISTS page_audit(page_id INTEGER PRIMARY KEY,run_id INTEGER REFERENCES runs,task_id INTEGER REFERENCES tasks,page_number INTEGER,input_cursor_hash TEXT,output_cursor_hash TEXT,fingerprint TEXT,returned_count INTEGER,task_new INTEGER,global_new INTEGER,hits_total INTEGER,http_status INTEGER,elapsed_seconds REAL,observed_at TEXT,anomaly TEXT);
+CREATE TABLE IF NOT EXISTS page_captures(page_id INTEGER PRIMARY KEY REFERENCES page_audit,raw_count INTEGER NOT NULL,captured_at TEXT NOT NULL,warning_scan_version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS page_records(page_id INTEGER REFERENCES page_audit,record_index INTEGER,post_uri TEXT,created_at_raw TEXT,indexed_at TEXT,record_json TEXT NOT NULL,PRIMARY KEY(page_id,record_index));
+CREATE TABLE IF NOT EXISTS page_warnings(warning_id INTEGER PRIMARY KEY,page_id INTEGER REFERENCES page_audit,kind TEXT NOT NULL,count INTEGER NOT NULL,created_at TEXT NOT NULL,details_json TEXT NOT NULL,UNIQUE(page_id,kind));
+CREATE INDEX IF NOT EXISTS warnings_page ON page_warnings(page_id,kind);
 CREATE TABLE IF NOT EXISTS page_time_bounds(page_id INTEGER PRIMARY KEY REFERENCES page_audit,first_created_at TEXT,last_created_at TEXT);
 CREATE TABLE IF NOT EXISTS post_hits(post_uri TEXT REFERENCES posts,task_id INTEGER REFERENCES tasks,run_id INTEGER REFERENCES runs,page_id INTEGER REFERENCES page_audit,PRIMARY KEY(post_uri,task_id));
 CREATE TABLE IF NOT EXISTS post_observations(observation_id INTEGER PRIMARY KEY,post_uri TEXT REFERENCES posts,post_cid TEXT,observed_at TEXT,data_json TEXT);
@@ -44,6 +48,22 @@ CREATE TABLE IF NOT EXISTS run_events(event_id INTEGER PRIMARY KEY,run_id INTEGE
 '''
 
 
+def public_post(value):
+    """Keep public PostView data only; viewer is account-specific state."""
+    if isinstance(value,list):
+        return [public_post(item) for item in value]
+    if not isinstance(value,dict):
+        return value
+    public_keys={'uri','cid','record','author','indexedAt','likeCount','replyCount','repostCount','quoteCount','embed','labels','threadgate'}
+    def strip_viewer(item):
+        if isinstance(item,dict):
+            return {key:strip_viewer(part) for key,part in item.items() if key != 'viewer'}
+        if isinstance(item,list):
+            return [strip_viewer(part) for part in item]
+        return item
+    return strip_viewer({key:part for key,part in value.items() if key in public_keys})
+
+
 def cursor_hash(value):
     return hashlib.sha256(value.encode()).hexdigest() if value else None
 
@@ -60,9 +80,9 @@ class Store:
             self.conn.execute('PRAGMA journal_mode=WAL')
             self.conn.execute('PRAGMA busy_timeout=5000')
             version = self.conn.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2, 3, 4):
+            if version not in (0, 1, 2, 3, 4, 5):
                 raise ValueError('未知数据库 schema 版本')
-            if version in (1, 2, 3):
+            if version in (1, 2, 3, 4):
                 backup_path = Path(str(self.path) + '.backup-v%s-%s' % (version, datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')))
                 with sqlite3.connect(str(backup_path)) as backup:
                     self.conn.backup(backup)
@@ -94,9 +114,9 @@ class Store:
                     migration_hook(self.conn)
                 if self.conn.execute('PRAGMA foreign_key_check').fetchone():
                     raise ValueError('迁移外键检查失败')
-                if version in (1, 2, 3) and self.conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+                if version in (1, 2, 3, 4) and self.conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                     raise ValueError('迁移完整性检查失败')
-                self.conn.execute('PRAGMA user_version=4')
+                self.conn.execute('PRAGMA user_version=5')
                 self.conn.execute("UPDATE tasks SET state='partial',reason='interrupted' WHERE state='running'")
         except BaseException:
             if hasattr(self, 'conn'):
@@ -197,13 +217,25 @@ class Store:
         with self.conn:
             self.conn.execute('UPDATE tasks SET state=?,reason=? WHERE task_id=?',(state,reason,task_id))
 
-    def record_page(self, task_id, records, output_cursor, hits_total, fingerprint, elapsed=0, anomaly=None, fail_hook=None):
+    def record_page(self, task_id, records, output_cursor, hits_total, fingerprint, elapsed=0, anomaly=None, fail_hook=None, raw_posts=None, warnings=None):
         task = self.task(task_id)
         task_new = global_new = 0
         stamp = now()
         with self.conn:
             page = self.conn.execute('INSERT INTO page_audit(run_id,task_id,page_number,input_cursor_hash,output_cursor_hash,fingerprint,returned_count,hits_total,http_status,elapsed_seconds,observed_at,anomaly) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                 (task['run_id'],task_id,task['page_count']+1,cursor_hash(task['cursor']),cursor_hash(output_cursor),fingerprint,len(records),hits_total,200,elapsed,stamp,anomaly)).lastrowid
+            if raw_posts is not None:
+                if len(raw_posts) != len(records):
+                    raise ValueError('原始API页与规范化记录数量不一致')
+                self.conn.execute('INSERT INTO page_captures VALUES(?,?,?,?)',(page,len(raw_posts),stamp,1 if warnings is not None else 0))
+                for ordinal, raw in enumerate(raw_posts):
+                    public = public_post(raw)
+                    source = public if isinstance(public,dict) else {}
+                    raw_record = source.get('record') if isinstance(source.get('record'),dict) else {}
+                    scalar = lambda value: value if isinstance(value,str) else None
+                    self.conn.execute('INSERT INTO page_records VALUES(?,?,?,?,?,?)',(page,ordinal,scalar(source.get('uri')),scalar(raw_record.get('createdAt')),scalar(source.get('indexedAt')),json_value(public)))
+            for warning in warnings or []:
+                self.conn.execute('INSERT INTO page_warnings(page_id,kind,count,created_at,details_json) VALUES(?,?,?,?,?)',(page,warning['kind'],warning['count'],stamp,json_value(warning.get('details',{}))))
             times = [record['created_at_utc'] for record in records if record.get('created_at_utc')]
             self.conn.execute('INSERT INTO page_time_bounds VALUES(?,?,?)',(page,times[0] if times else None,times[-1] if times else None))
             for record in records:

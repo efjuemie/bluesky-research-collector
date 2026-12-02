@@ -250,6 +250,9 @@ def create_app(root=None, api_factory=None):
                     row = store.conn.execute('SELECT r.state,r.reason,c.config_json FROM runs r JOIN run_control c USING(run_id) WHERE r.run_id=?', (run_id,)).fetchone()
                     if row is None or (row['state'] not in ('pending', 'paused_manual', 'paused_budget', 'running', 'stopped', 'paused_access') and not (row['state'] == 'failed' and row['reason'] == 'authentication_401')):
                         abort(409, '本运行不可自动继续，请复核错误或覆盖状态')
+                    legacy = store.conn.execute("SELECT COUNT(*) FROM tasks WHERE run_id=? AND state='incomplete' AND reason IN ('nonmonotonic_declared_time','nonmonotonic_declared_time_across_pages')", (run_id,)).fetchone()[0]
+                    if legacy:
+                        abort(409, '请先完成旧声明时间误停窗口的本地人工复核，再另行授权继续')
                     saved = normalize_config(json.loads(row['config_json']))
                     budget_keys = ('max_search_requests', 'max_runtime_minutes', 'max_unique_posts')
                     if {k:v for k,v in saved.items() if k not in budget_keys} != {k:v for k,v in config.items() if k not in budget_keys}:
@@ -265,6 +268,26 @@ def create_app(root=None, api_factory=None):
             state['thread'] = thread
             thread.start()
             return jsonify(run_id=run_id)
+
+    @app.post('/api/projects/<identity>/tasks/<int:task_id>/review')
+    def review_legacy_task(identity, task_id):
+        from .storage import Store
+        from .auth import FileLock
+        from .api import NetworkGate
+        from .recovery import review_task
+        with lock:
+            idle()
+            data = payload()
+            if data.get('confirmed') is not True:
+                abort(400, '本地复核需要明确确认；此操作不会启动API请求')
+            with Store(directory(identity) / 'research.sqlite3') as store:
+                task = store.task(task_id)
+                if task['run_id'] != data.get('run_id'):
+                    abort(409, '复核窗口与当前选择运行不匹配')
+                with FileLock(private / 'session.lock'):
+                    result = review_task(store, task_id, confirmed=True,
+                        access_status=NetworkGate(private / 'access.local.json').status())
+            return jsonify(result)
 
     @app.post('/api/control')
     def control():
@@ -301,8 +324,11 @@ def create_app(root=None, api_factory=None):
                         result['error'] = result['snapshot']['diagnostic']
                     if result['snapshot'].get('current_task'):
                         result['snapshot']['current_task'].pop('cursor', None)
-                    from .monitor import window_diagnostics
+                    from .monitor import window_diagnostics, quality_summary, recovery_candidates
+                    from .api import NetworkGate
                     result['windows'] = window_diagnostics(conn, run_id)
+                    result['quality'] = quality_summary(conn, run_id)
+                    result['recovery_tasks'] = recovery_candidates(conn, run_id, NetworkGate(private / 'access.local.json').status())
                     diagnostic_file = directory(identity) / ('run-%s.diagnostic.json' % run_id)
                     if not result['active'] and diagnostic_file.exists() and result['snapshot']['state'] in ('failed','paused_access'):
                         result['error'] = json.loads(diagnostic_file.read_text(encoding='utf-8'))

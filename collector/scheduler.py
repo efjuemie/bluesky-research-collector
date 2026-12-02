@@ -8,6 +8,11 @@ from .storage import now
 from .worker import collect_task
 
 VERIFIED = {'complete_reported', 'empty_reported'}
+LOCAL_FAILURES = {'invalid_cursor','invalid_parameters_400','malformed_response','malformed_posts',
+                  'malformed_hits_total','malformed_post'}
+NORMAL_DENSITY_REASONS = {None,'probe_ready','reported_count_discrepancy','interrupted',
+                         'max_search_requests','max_runtime_minutes','max_unique_posts',
+                         'saturation_pending','resumed_after_access_review','resumed_declared_time_review'}
 
 
 def initialize_run(store, config):
@@ -90,12 +95,23 @@ def snapshot(store_or_connection, run_id):
     metrics = conn.execute('SELECT * FROM request_metrics WHERE run_id=?', (run_id,)).fetchone()
     current = next((t for t in leaves if t['state'] in ('running','partial','paused_budget','paused_manual')), None)
     diagnostic = conn.execute('SELECT d.diagnostic_json FROM error_details d JOIN errors e USING(error_id) WHERE e.run_id=? ORDER BY error_id DESC LIMIT 1',(run_id,)).fetchone()
+    page_total = conn.execute('SELECT COUNT(*) FROM page_audit WHERE run_id=?',(run_id,)).fetchone()[0]
+    warnings = {'evidence':'legacy_unknown' if page_total else 'not_observed','known_pages':0,
+                'unknown_pages':page_total,'known_event_counts':None}
+    warning_tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('page_captures','page_warnings')")}
+    if len(warning_tables) == 2:
+        scanned = conn.execute('SELECT COUNT(*) FROM page_captures c JOIN page_audit a USING(page_id) WHERE a.run_id=? AND c.warning_scan_version>=1',(run_id,)).fetchone()[0]
+        events = {row['kind']:row['events'] for row in conn.execute('SELECT w.kind,SUM(w.count) events FROM page_warnings w JOIN page_captures c USING(page_id) JOIN page_audit a USING(page_id) WHERE a.run_id=? AND c.warning_scan_version>=1 GROUP BY w.kind',(run_id,))}
+        warnings.update(known_pages=scanned,unknown_pages=page_total-scanned,
+                        known_event_counts=events if scanned else None,
+                        evidence='complete_scan' if scanned == page_total and page_total else 'partial_scan' if scanned else warnings['evidence'])
     return {'run_id': run_id, 'state': run['state'], 'reason': run['reason'], 'started_at': run['started_at'],
             'counts': counts, 'metrics': dict(metrics) if metrics else {}, 'active_seconds': control['active_seconds'] if control else 0,
             'daily_coverage': days, 'total_seconds': total, 'verified_seconds': verified,
             'verified_fraction': verified/total if total else 0, 'task_states': states, 'current_task': current,
             'coverage_definition': '叶窗口API报告核验时长；不是平台全量召回率',
             'diagnostic': json.loads(diagnostic[0]) if diagnostic and run['state'] in ('failed','paused_access') else None,
+            'time_warnings': warnings,
             'validated_max_hits': json.loads(control['config_json']).get('validated_max_hits') if control else None}
 
 
@@ -112,6 +128,12 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
     def dense(task):
         hits = task['hits_first']
         return hits is not None and (hits > (config['validated_max_hits'] or config['candidate_max_hits']) or hits >= config['reported_saturation_threshold'])
+    def needs_work(task):
+        if task['state'] == 'failed' and task['reason'] in LOCAL_FAILURES:
+            return False
+        if task['state'] in ('incomplete','exhausted_unverified'):
+            return dense(task) and task['reason'] in NORMAL_DENSITY_REASONS
+        return task['state'] not in VERIFIED or dense(task)
     def budget_reason(include_search=True):
         row = store.conn.execute('SELECT search_requests FROM runs WHERE run_id=?', (run_id,)).fetchone()
         if include_search and config['max_search_requests'] is not None and row[0] >= config['max_search_requests']:
@@ -159,9 +181,9 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                     # No partitioning or network operation may bypass persisted access state.
                     if status['reason'] != 'server_retry_wait' or not status.get('until') or time.time() < status['until']:
                         return finish('paused_access', status['reason'])
-            task = next((t for t in leaves if t['state'] not in VERIFIED or dense(t)), None)
+            task = next((t for t in leaves if needs_work(t)), None)
             if task is None:
-                return finish('completed_reported', 'API报告匹配；平台全量与主题相关性仍待独立核验')
+                return finish('coverage_requires_review', '已处理其余正常计划；异常/未知窗口保留，需逐窗人工复核')
             if task['state'] == 'failed':
                 return finish('failed', task['reason'])
             if task['state'] == 'paused_access':
@@ -181,10 +203,13 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                              max_pages=1, on_page=checkpoint, gate_should_stop=gate_stopped)
                 task = dict(store.task(task['task_id']), **{k: task[k] for k in ('depth','local_date','parent_task_id','initial_minutes')})
             if task['state'] in ('failed','paused_access'):
+                if task['state'] == 'failed' and task['reason'] in LOCAL_FAILURES:
+                    checkpoint()
+                    continue
                 return finish(task['state'], task['reason'])
             limit = config['validated_max_hits'] or config['candidate_max_hits']
             density = task['hits_first'] is not None and (task['hits_first'] > limit or task['hits_first'] >= config['reported_saturation_threshold'])
-            normal_density = task['reason'] in (None, 'probe_ready', 'reported_count_discrepancy', 'interrupted', 'max_search_requests', 'max_runtime_minutes', 'max_unique_posts', 'saturation_pending', 'resumed_after_access_review')
+            normal_density = task['reason'] in NORMAL_DENSITY_REASONS
             if density and normal_density:
                 if stopped():
                     store.set_state(task['task_id'], 'incomplete', 'saturation_pending')
@@ -196,17 +221,23 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                     checkpoint()
                     continue
                 store.set_state(task['task_id'], 'incomplete', 'saturation_or_density_requires_review')
-                return finish('coverage_requires_review', '最小/固定/统一日窗口仍超出候选阈值；未继续细分')
+                checkpoint()
+                continue
             if task['state'] in ('incomplete','exhausted_unverified'):
-                return finish('coverage_requires_review', task['reason'])
+                checkpoint()
+                continue
             if task['state'] not in VERIFIED:
                 result = collect_task(store, api, task['task_id'], plan['study_start'], plan['study_end'],
                                       timezone=config['timezone'], page_size=config['page_size'],
                                       should_stop=stopped, on_page=checkpoint, gate_should_stop=gate_stopped)
                 if result['state'] in ('failed','paused_access'):
+                    if result['state'] == 'failed' and result['reason'] in LOCAL_FAILURES:
+                        checkpoint()
+                        continue
                     return finish(result['state'], result['reason'])
                 if result['state'] in ('incomplete','exhausted_unverified'):
-                    return finish('coverage_requires_review', result['reason'])
+                    checkpoint()
+                    continue
                 if stopped() and result['state'] not in VERIFIED:
                     reason = budget_reason()
                     store.set_state(task['task_id'], 'paused_budget' if reason else 'paused_manual', reason)

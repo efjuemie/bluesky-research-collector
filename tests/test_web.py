@@ -252,3 +252,102 @@ def test_exhausted_stable_report_discrepancy_shows_exact_gap(tmp_path):
         replaced=window_diagnostics(store.conn,run)[0]
         assert replaced['reported_minus_unique'] is None
         assert '父窗已替换' in replaced['report_comparison']
+
+
+def legacy_web_project(web, extra_tasks=0):
+    import hashlib
+    from collector.storage import Store
+    from collector.scheduler import initialize_run
+    from collector.parser import normalize_post
+    app,client,headers,root=web
+    project=client.post('/api/projects',json={'name':'合成历史复核','config':{'start_date':'2026-11-03','end_date':'2026-11-03'}},headers=headers).json
+    db=root/'projects'/'web'/project['id']/'research.sqlite3'
+    with Store(db) as store:
+        run=initialize_run(store,project['config'])
+        task=store.conn.execute('SELECT MIN(task_id) FROM tasks').fetchone()[0]
+        post=normalize_post({'uri':'at://did:plc:fixture/app.bsky.feed.post/review','author':{'did':'did:plc:fixture'},'record':{'text':'合成旧记录','createdAt':'2026-11-03T12:00:00Z'}},'2026-11-03T05:00:00Z','2026-11-04T05:00:00Z')
+        store.record_page(task,[post],'saved-sensitive-cursor',4318,hashlib.sha256(post['post_uri'].encode()).hexdigest(),anomaly='nonmonotonic_declared_time')
+        store.set_state(task,'incomplete','nonmonotonic_declared_time')
+        with store.conn:
+            store.conn.execute("UPDATE runs SET state='coverage_requires_review',search_requests=1 WHERE run_id=?",(run,))
+            store.conn.execute('UPDATE request_metrics SET logical_search_calls=1,probe_search_calls=1 WHERE run_id=?',(run,))
+        for index in range(extra_tasks):
+            store.add_task(run,'extra%d'%index,'extra%d'%index,'2026-11-03T05:00:00Z','2026-11-04T05:00:00Z')
+        # Recreate the pre-upgrade schema4 shape. GET must not migrate it.
+        with store.conn:
+            for table in ('page_records','page_captures','page_warnings'):
+                store.conn.execute('DROP TABLE '+table)
+            store.conn.execute('PRAGMA user_version=4')
+    return project,run,task,db
+
+
+def test_legacy_schema4_status_and_review_are_separate_local_actions(web):
+    import sqlite3
+    app,client,headers,root=web
+    project,run,task,db=legacy_web_project(web,extra_tasks=101)
+    url='/api/projects/'+project['id']
+    response=client.get(url+'/status',headers=headers)
+    assert response.status_code==200, response.json
+    data=response.json
+    assert len(data['windows'])==100 and all(x['task_id']!=task for x in data['windows'])
+    assert any(x['task_id']==task and x['run_id']==run and x['review']['eligible'] for x in data['recovery_tasks'])
+    assert data['quality']['pages_warning_unknown']==1
+    assert 'saved-sensitive-cursor' not in response.text
+    review_url=url+'/tasks/%s/review'%task
+    assert client.post(review_url,json={'run_id':run,'confirmed':False},headers=headers).status_code==400
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone()[0]==4
+        assert not conn.execute("SELECT name FROM sqlite_master WHERE name='page_records'").fetchone()
+    result=client.post(review_url,json={'run_id':run,'confirmed':True},headers=headers)
+    assert result.status_code==200 and result.json['approved']
+    assert app.extensions['collector_state']['thread'] is None
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT state FROM runs WHERE run_id=?",(run,)).fetchone()[0]=='paused_manual'
+        assert conn.execute('SELECT anomaly FROM page_audit').fetchone()[0]=='nonmonotonic_declared_time'
+        assert conn.execute('SELECT COUNT(*) FROM run_events').fetchone()[0]==1
+    assert client.post(url+'/start',json={'run_id':run},headers=headers).status_code==400
+
+
+def test_legacy_review_reports_tampered_cursor_blocker(web):
+    import sqlite3
+    app,client,headers,root=web
+    project,run,task,db=legacy_web_project(web)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE tasks SET cursor='tampered' WHERE task_id=?",(task,))
+    response=client.get('/api/projects/'+project['id']+'/status',headers=headers)
+    review=response.json['recovery_tasks'][0]['review']
+    assert not review['eligible'] and 'saved_cursor_hash_mismatch' in review['blockers']
+    assert client.post('/api/projects/'+project['id']+'/tasks/%s/review'%task,json={'run_id':run,'confirmed':True},headers=headers).status_code==400
+    assert app.extensions['collector_state']['thread'] is None
+
+
+def test_warning_scan_zero_version_is_unknown_and_new_warning_visible(tmp_path):
+    from collector.storage import Store
+    from collector.monitor import quality_summary
+    with Store(tmp_path/'warnings.sqlite3') as store:
+        run=store.create_run({})
+        task=store.add_task(run,'warning','fixture','2026-11-03T00:00:00Z','2026-11-04T00:00:00Z')
+        store.record_page(task,[],None,0,'fixture',raw_posts=[])
+        result=quality_summary(store.conn,run)
+        assert result['pages_warning_unknown']==1 and result['pages_warning_scanned']==0
+        with store.conn:
+            store.conn.execute('UPDATE page_captures SET warning_scan_version=1')
+            store.conn.execute("INSERT INTO page_warnings(page_id,kind,count,created_at,details_json) VALUES(1,'nonmonotonic_declared_time',1,'2026-12-02','{}')")
+        result=quality_summary(store.conn,run)
+        assert result['pages_warning_unknown']==0
+        assert result['warnings'][0]['count']==1 and '非致命' in result['warnings'][0]['explanation']
+
+
+def test_non_legacy_exception_monitor_does_not_rescan_fingerprints(tmp_path, monkeypatch):
+    from collector.storage import Store
+    from collector.monitor import recovery_candidates
+    import collector.recovery
+    def forbidden(*args,**kwargs):
+        raise AssertionError('non-legacy windows must not recompute full-page evidence on polling')
+    monkeypatch.setattr(collector.recovery,'inspect_task',forbidden)
+    with Store(tmp_path/'nonlegacy.sqlite3') as store:
+        run=store.create_run({})
+        task=store.add_task(run,'bad','fixture','2026-11-03T00:00:00Z','2026-11-04T00:00:00Z')
+        store.set_state(task,'incomplete','repeated_cursor')
+        item=recovery_candidates(store.conn,run,{})[0]
+        assert not item['review']['eligible'] and '重复游标' in item['explanation']

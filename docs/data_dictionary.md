@@ -1,6 +1,6 @@
 # 数据字典与导出口径
 
-此文档对应当前 SQLite schema 4 和 CSV／XLSX 实现，不表示任务书的完整 P0 已实现。数据库 `PRAGMA user_version=4`；运行时间用于审计，不能作为帖子发布时间。真实采集数据、凭据、会话和导出不应进入 Git。
+此文档对应当前 SQLite schema 5 和 CSV／XLSX 实现，不表示任务书的完整 P0 已实现。数据库 `PRAGMA user_version=5`；运行时间用于审计，不能作为帖子发布时间。真实采集数据、凭据、会话和导出不应进入 Git。
 
 ## SQLite 表与关系
 
@@ -15,14 +15,17 @@
 | `post_keyword` | `(post_uri, keyword_id)`; `first_run`, `last_run`, `hit_count` | 全库来源关联。`hit_count` 计首次出现于不同 task 的次数，同 task 重复页不递增；不是原始返回次数。 |
 | `post_hits` | `(post_uri, task_id)`; `run_id`, `page_id` | 每帖每任务保留首次来源页。不同窗口/运行有独立 task，因此可追溯；重复页仍在 `page_audit`，不会重复此关联。 |
 | `page_audit` | `page_id`; `run_id`, `task_id`, `page_number`, `input_cursor_hash`, `output_cursor_hash`, `fingerprint`, `returned_count`, `task_new`, `global_new`, `hits_total`, `http_status`, `elapsed_seconds`, `observed_at`, `anomaly` | 每个成功保存页的审计。cursor 只输出摘要；`task_new` 为任务内首次 URI 数，`global_new` 为全库首次 URI 数，跨词重复正常。 |
+| `page_captures`（schema5） | `page_id`，外键指向page_audit；`raw_count`, `captured_at`, `warning_scan_version` | 该页是否确实保存了原始API顺序及扫描警告。raw_count含重复／缺URI；warning_scan_version=1表示已扫描，0表示仅存原始顺序但未扫描。旧页无行，含义未知。 |
+| `page_records`（schema5） | `(page_id,record_index)`；`post_uri`, `created_at_raw`, `indexed_at`, `record_json` | 每页0基API返回顺序，一返回位置一行；重复URI及缺URI也保留。原始声明／索引时间不被查询边界或新观测替代。 |
+| `page_warnings`（schema5） | `warning_id`；`page_id`, `kind`, `count`, `created_at`, `details_json`，UNIQUE(page_id,kind) | 按页及警告类型聚合事件数与观测时间；details定位原始记录下标、逆序对和跨页来源。警告不作为分页阻断原因。 |
 | `page_time_bounds` | `page_id`（外键指向`page_audit`）; `first_created_at`, `last_created_at` | 按返回顺序保存本页首尾可解析声明时间，与页事务同提交。跨页顺序检查及重启恢复读取此不可变边界，不依赖可能被后续观测更新的`posts`。无可解析时间为NULL。 |
 | `post_observations` | `observation_id`; `post_uri`, `post_cid`, `observed_at`, `data_json` | 当前合并后的记录发生变化时保留旧数据 JSON/CID；`observed_at` 是旧版本被替换的时间，不是旧版本首次采到时间。不是每次返回的完整观测序列。 |
 | `invalid_records` | `record_id`; `page_id`, `data_json` | 缺失 URI 的规范化返回，保留审计，不计入 `posts`。非空但非法 URI 留在 `posts` 并标为无效。 |
 | `errors` | `error_id`; `run_id`, `task_id`, `kind`, `created_at` | 脱敏错误分类；不保存请求密码、JWT、响应认证体。 |
 
-SQLite 启用 WAL、外键、5秒 busy timeout。`posts(author_did,created_at_utc)`、`posts(created_at_utc)`、`post_hits(task_id,post_uri)`、`tasks(state,keyword_id)`、`page_audit(run_id,task_id)` 有索引。每页的帖子 UPSERT、来源、页审计及下一 cursor 在同一事务提交；异常整页回滚。每个 Store 独立连接，项目锁防并行写入。
+SQLite 启用 WAL、外键、5秒 busy timeout。`posts(author_did,created_at_utc)`、`posts(created_at_utc)`、`post_hits(task_id,post_uri)`、`tasks(state,keyword_id)`、`page_audit(run_id,task_id)` 有索引。每页的帖子 UPSERT、来源、页审计、原始记录顺序、捕获标记、警告及下一 cursor 在同一事务提交；异常整页回滚。每个 Store 独立连接，项目锁防并行写入。
 
-schema 1→2迁移只新增`page_time_bounds`表，保留已有研究数据、游标和审计。旧版已提交页面没有可靠的原始首尾顺序，迁移不从最新帖子内容推造边界；只有schema 2新保存的页面参与跨页顺序检查。未知版本拒绝打开。
+schema 1→2迁移只新增`page_time_bounds`表，保留已有研究数据、游标和审计。旧版已提交页面没有可靠的原始首尾顺序，迁移不从最新帖子内容推造边界；从schema 2起确实保存过的页边界可用于跨页顺序检查。未知版本拒绝打开。
 
 schema 3新增：
 
@@ -36,7 +39,11 @@ schema 3新增：
 | `run_events` | event_id | 运行事件及安全详细信息。 |
 | `error_details`（schema4） | error_id，外键指向errors | 白名单安全诊断JSON，包括实际阶段、官方安全error code、HTTP、请求类别和可执行说明；errors导出以diagnostic_json附带。 |
 
-旧v1／v2／v3由Store迁移到当前v4前创建数据库备份、事务建表、回填能核验的运行质量并校验外键。schema4给旧错误回填legacy_unknown安全诊断，不推造历史官方错误码；原errors表不改列。导出以只读方式直接兼容旧库，不触发迁移；没有post_run_quality的旧库明确在清单标记`legacy_latest_post_quality`。
+旧v1／v2／v3／v4由Store迁移到当前v5前创建数据库备份、事务建表、回填能核验的运行质量并校验外键及数据库完整性。schema4给旧错误回填legacy_unknown安全诊断，不推造历史官方错误码；原errors表不改列。导出以只读方式直接兼容旧库，不触发迁移；没有post_run_quality的旧库明确在清单标记`legacy_latest_post_quality`。
+
+schema5仅新增原始页顺序与警告表，不改写旧`page_audit.anomaly`，不从已去重`posts`或`post_hits`补造旧页的原始记录顺序或警告次数。旧页即使有`returned_count`，也不代表已知其中每个返回位置或当时的警告数。旧库中没有page_captures行的页，或warning_scan_version=0的页，不能被统计为“已扫描且0警告”。
+
+`page_records.record_json`保存公开PostView字段及公开record／author／embed，递归移除账号相关viewer状态；它不是包含认证头的HTTP响应字节副本。正常声明／索引时间字符串逐字保留；若时间字段是非字符串，标量列为NULL，原值仍可由record_json核对。原始记录顺序与去重主表分开，同一URI后续更新不会改变已保存页中的记录。新API页即使为空也有raw_count=0的捕获标记，与旧页未知不同。本轮新增表在SQLite中审计，不改变既有CSV／XLSX列或文件格式。
 
 ## 帖子字段（`posts.data_json` 与 CSV）
 
@@ -129,4 +136,22 @@ XLSX单元格超过32,767个UTF-16码元或含XML不可表示字符时，不静�
 
 ## 分页时间顺序诊断
 
-`page_audit.anomaly=nonmonotonic_declared_time`表示页内声明时间出现逆序；`nonmonotonic_declared_time_across_pages`表示上一已保存页面的最后可解析声明时间早于新页首个可解析声明时间。页面和来源照常保存，任务标记`incomplete`并停止该窗口。恢复使用`page_time_bounds`重新建立前页边界。服务端排序依据sortAt，可能与createdAt不同，因此这些是声明时间质量诊断，不表示帖子无效或平台数据错误。
+新页面的声明时间逆序、关键字段缺失／无效及查询／研究边界异常保存在`page_warnings`，不写成新的`page_audit.anomaly`，不会仅因此停止正常cursor分页、拆分窗口或将任务改成incomplete。API返回顺序始终保留，不按createdAt重新排序。结构无效或研究区间外的记录仍按原有valid口径判断，警告本身不修改纳入标记。
+
+| kind | count及定位含义 |
+|---|---|
+| `nonmonotonic_declared_time` | 本页相邻可解析声明时间之间，后者比前者晚的对数；跳过不可解析时间，details.pairs保存0基位置对。 |
+| `nonmonotonic_declared_time_across_pages` | 最近已保存的可解析页末时间早于新页首个可解析时间时计1；details记录新页位置及previous_page_id。 |
+| `missing_time`／`invalid_time` | 本页声明时间缺失／不可解析的返回记录数。 |
+| `missing_indexed_at`／`invalid_indexed_at` | 本页索引时间缺失／不可解析的返回记录数。 |
+| `invalid_uri`／`invalid_author`／`unreadable_record` | 对应结构质量问题的返回记录数，使用原有规范化质量标记。 |
+| `outside_query`／`outside_study` | 声明时间在查询窗口／全局研究窗口外的返回记录数，两种边界分开判断。 |
+| `malformed_optional_fields` | 无法正常规范化的返回记录数；原始公开记录仍保存在原位置。 |
+
+每页同kind一条，count可以大于1；created_at是这批警告随页面保存的UTC观测时间，不能当作帖子发表时间。同一返回位置可同时触发多种警告，因此各kind计数之和不是独立帖子数，也不是独立异常记录数。已扫描页没有某kind才可视为该kind为0；未扫描旧页的计数保持未知。
+
+声明时间排序诊断使用“UTC整秒＋完整小数部分”精确键，去除小数尾零使`.1`与`.100`等价；offset等价、不同小数位以及同一微秒内的纳秒递增均可正确审计。原始字段、页边界仍保留全部小数位，重启后跨页比较同样适用。此精确键仅用于声明时间顺序；研究纳入／查询边界及indexed_delta_seconds仍沿用datetime计算的微秒精度。任何精度字段都不表示真实物理时钟达到相应准确度。
+
+分页阻断与警告独立：重复cursor、重复页指纹、空页仍有cursor及连续两页task_new=0等仍随可保存的页面写入对应anomaly并停止该窗口；无法识别的响应结构则保持failed，不伪造可解析页审计。分页异常与声明时间警告同时出现时，保留警告和原始页，但由分页异常优先决定任务状态。连续无新增按本任务独立URI计算，含缺URI页；其计数由page_audit恢复，跨探测／分页调用和重启有效，不拿全项目跨关键词重合误判。
+
+旧`page_audit.anomaly=nonmonotonic_declared_time`或`nonmonotonic_declared_time_across_pages`仍原样保留，迁移不会静默继续。只有针对指定旧任务／末页、通过证据一致性检查并记录明确人工核验，才可解除这一历史误阻断；不能借此放行真实分页异常、访问限制或覆盖差异。恢复后有cursor按原cursor继续，无cursor本地完成计数判定，不重新请求已经提交的最终页。

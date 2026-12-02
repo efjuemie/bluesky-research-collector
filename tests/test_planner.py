@@ -139,7 +139,7 @@ def test_access_or_invalid_cursor_never_partitions(store,kind):
         raise CollectorError(kind)
     api = API(handler)
     result = run_collection(store,api,run)
-    assert result['state'] in ('paused_access','failed')
+    assert result['state'] == ('coverage_requires_review' if kind == 'invalid_cursor' else 'paused_access')
     assert len(api.calls) == 1
     assert store.conn.execute('SELECT COUNT(*) FROM tasks').fetchone()[0] == 1
 
@@ -152,7 +152,7 @@ def test_minimum_or_uniform_dense_window_is_not_verified(store,mode):
     result = run_collection(store,api,run)
     assert result['state'] == 'coverage_requires_review'
     assert result['verified_seconds'] == 0
-    assert len(api.calls) <= 2
+    assert len(api.calls) == (2 if mode == 'fixed' else 3)
 
 
 @pytest.mark.parametrize('hits,expected',[(None,'coverage_requires_review'),(9999,'coverage_requires_review'),(0,'completed_reported')])
@@ -199,7 +199,7 @@ def test_migration_is_atomic_and_backup_keeps_old_rows(tmp_path):
         assert conn.execute('SELECT COUNT(*) FROM tasks').fetchone()[0] == 1
     assert list(tmp_path.glob('old.sqlite.backup-v2-*'))
     with Store(path) as store:
-        assert store.conn.execute('PRAGMA user_version').fetchone()[0] == 4
+        assert store.conn.execute('PRAGMA user_version').fetchone()[0] == 5
         assert store.conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
         assert store.conn.execute('PRAGMA foreign_key_check').fetchall() == []
 
@@ -376,7 +376,7 @@ def test_existing_schema3_errors_upgrade_with_unknown_historical_stage(tmp_path)
         store.conn.execute('PRAGMA user_version=3')
         store.conn.commit()
     with Store(path) as store:
-        assert store.conn.execute('PRAGMA user_version').fetchone()[0]==4
+        assert store.conn.execute('PRAGMA user_version').fetchone()[0]==5
         raw=store.conn.execute('SELECT diagnostic_json FROM error_details').fetchone()[0]
         detail=json.loads(raw)
         assert detail['stage']=='legacy_unknown'
