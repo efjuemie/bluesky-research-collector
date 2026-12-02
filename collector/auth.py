@@ -1,0 +1,95 @@
+"""Private local configuration. Never include these files in research output."""
+import json
+import os
+import stat
+import tempfile
+from pathlib import Path
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != 'nt':
+        os.chmod(path.parent, 0o700)
+    fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        if os.name != 'nt':
+            os.chmod(path, 0o600)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def read_private(path):
+    path = Path(path)
+    if not path.exists():
+        return None
+    if os.name != 'nt':
+        if stat.S_IMODE(path.stat().st_mode) & 0o077 or stat.S_IMODE(path.parent.stat().st_mode) & 0o077:
+            raise PermissionError('私有目录应为0700，凭据和会话文件应为0600；请修正权限')
+    with path.open(encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+def save_credentials(private_dir, handle, app_password, service_url='https://bsky.social'):
+    if not handle.strip() or not app_password:
+        raise ValueError('Handle 和 App Password 不能为空')
+    if service_url != 'https://bsky.social':
+        raise ValueError('Phase A 仅支持已验证的 https://bsky.social 认证入口')
+    root = Path(private_dir)
+    # Holding the session lock prevents replacing credentials under a live client.
+    with FileLock(root / 'session.lock'):
+        atomic_json(root / 'credentials.local.json', dict(handle=handle.strip(), app_password=app_password, service_url=service_url))
+        (root / 'session.local.json').unlink(missing_ok=True)
+
+
+class FileLock:
+    """OS advisory exclusive lock, released automatically on process death."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.stream = None
+
+    def acquire(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.stream = open(self.path, 'a+b')
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                self.stream.seek(0)
+                if not self.stream.read(1):
+                    self.stream.write(b'0')
+                    self.stream.flush()
+                self.stream.seek(0)
+                msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                os.fchmod(self.stream.fileno(), 0o600)
+                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, IOError):
+            self.stream.close()
+            self.stream = None
+            raise RuntimeError('已有进程使用此项目或会话') from None
+        return self
+
+    def release(self):
+        if self.stream:
+            if os.name == 'nt':
+                import msvcrt
+                self.stream.seek(0)
+                msvcrt.locking(self.stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
+            self.stream.close()
+            self.stream = None
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *args):
+        self.release()
