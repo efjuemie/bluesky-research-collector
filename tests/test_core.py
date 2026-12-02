@@ -79,7 +79,8 @@ def test_38_no_cursor_and_changing_hits(db):
     assert run_task(db,MockAPI([{'posts':[post(i) for i in range(38)],'hitsTotal':38}]),task)['state']=='complete_reported'
     task2=setup_task(db,'kw2','two')
     result=run_task(db,MockAPI([{'posts':[post(1)],'hitsTotal':2,'cursor':'a'},{'posts':[post(2)],'hitsTotal':3}]),task2)
-    assert result['state']=='incomplete'
+    assert result['state']=='exhausted_unverified'
+    assert result['reason']=='hits_total_changed'
 
 
 @pytest.mark.parametrize('second,reason',[
@@ -387,7 +388,7 @@ def test_v1_to_v2_schema_migration(tmp_path):
         db.conn.execute('PRAGMA user_version=1')
         db.conn.commit()
     with Store(path) as db:
-        assert db.conn.execute('PRAGMA user_version').fetchone()[0]==2
+        assert db.conn.execute('PRAGMA user_version').fetchone()[0]==4
         assert db.conn.execute('SELECT count(*) FROM page_time_bounds').fetchone()[0]==0
         assert db.valid_count()==1
         assert db.task(task)['cursor']=='a'

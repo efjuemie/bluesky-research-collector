@@ -1,6 +1,7 @@
 """Private local configuration. Never include these files in research output."""
 import json
 import os
+import re
 import stat
 import tempfile
 from pathlib import Path
@@ -37,7 +38,8 @@ def read_private(path):
 
 
 def save_credentials(private_dir, handle, app_password, service_url='https://bsky.social'):
-    if not handle.strip() or not app_password:
+    handle = normalize_handle(handle)
+    if not app_password or not app_password.strip():
         raise ValueError('Handle 和 App Password 不能为空')
     if service_url != 'https://bsky.social':
         raise ValueError('Phase A 仅支持已验证的 https://bsky.social 认证入口')
@@ -93,3 +95,37 @@ class FileLock:
 
     def __exit__(self, *args):
         self.release()
+
+
+def normalize_handle(handle):
+    handle = handle.strip().removeprefix('@') if isinstance(handle,str) else ''
+    if not handle or not re.fullmatch(r'[A-Za-z0-9.-]+',handle):
+        raise ValueError('Handle 不能为空或包含URL、空白')
+    return handle
+
+
+def credential_status(private_dir):
+    root = Path(private_dir)
+    result = {}
+    for name, key in [('credentials.local.json','credentials'),('session.local.json','session'),('access.local.json','access_pause')]:
+        path = root/name
+        result[key+'_exists'] = path.is_file()
+        result[key+'_permissions_ok'] = (not path.exists() or os.name=='nt' or not (stat.S_IMODE(path.stat().st_mode)&0o077 or stat.S_IMODE(root.stat().st_mode)&0o077))
+    return result
+
+
+def validate_and_save_credentials(private_dir, handle, app_password, network=None):
+    """Explicit user action: validate candidate before touching saved credentials."""
+    from .api import BlueskyAPI, CollectorError
+    try:
+        handle=normalize_handle(handle)
+        if not isinstance(app_password,str) or not app_password.strip():
+            raise ValueError('empty password')
+    except ValueError:
+        raise CollectorError('invalid_credentials') from None
+    api=BlueskyAPI(private_dir, network)
+    try:
+        api.configure_credentials(handle,app_password)
+        return {'configured':True,'authentication_verified':True,'observed_api_counters':dict(api.guard.counters)}
+    finally:
+        api.close()

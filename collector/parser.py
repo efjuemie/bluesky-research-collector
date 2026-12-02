@@ -82,6 +82,10 @@ def normalize_post(view, study_start, study_end, timezone_name='America/New_York
     reply = record.get('reply') or {}
     parent = (reply.get('parent') or {}).get('uri')
     root = (reply.get('root') or {}).get('uri')
+    media=embed.get('media') or embed
+    alt_texts=[image.get('alt','') for image in media.get('images',[]) if isinstance(image,dict)]
+    if media.get('alt') is not None:
+        alt_texts.append(media['alt'])
     result = dict(post_uri=uri, post_cid=view.get('cid'),
                   post_url=('https://bsky.app/profile/%s/post/%s' % match.groups()) if match else None,
                   text=text, created_at_raw=created,
@@ -94,6 +98,8 @@ def normalize_post(view, study_start, study_end, timezone_name='America/New_York
                   author_labels_json=json_value(author.get('labels') or []), langs_json=json_value(record.get('langs') or []),
                   hashtags_json=json_value(tags), urls_json=json_value(list(dict.fromkeys(urls))),
                   mentions_json=json_value(list(dict.fromkeys(mentions))),
+                  alt_texts_json=json_value(alt_texts),topic_review_status='unreviewed',
+                  reply_parent_cid=(reply.get('parent') or {}).get('cid'),reply_root_cid=(reply.get('root') or {}).get('cid'),
                   is_reply=bool(reply), reply_parent_uri=parent, reply_root_uri=root, reply_parent_did=uri_did(parent),
                   is_quote=bool(quote_uri), quote_uri=quote_uri, quote_author_did=uri_did(quote_uri),
                   has_media=bool(embed_type and ('images' in embed_type or 'video' in embed_type or 'recordWithMedia' in embed_type)),

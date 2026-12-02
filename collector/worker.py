@@ -10,7 +10,7 @@ from .storage import cursor_hash
 TERMINAL = {'complete_reported','empty_reported','exhausted_unverified','incomplete'}
 
 
-def collect_task(store, api, task_id, study_start, study_end, timezone='America/New_York', max_search_requests=None, max_unique_posts=None, max_runtime_minutes=None, should_stop=lambda:False, page_size=100, sleep=time.sleep):
+def collect_task(store, api, task_id, study_start, study_end, timezone='America/New_York', max_search_requests=None, max_unique_posts=None, max_runtime_minutes=None, should_stop=lambda:False, page_size=100, sleep=time.sleep, max_pages=None, on_page=lambda:None, gate_should_stop=None):
     if not 1 <= page_size <= 100:
         raise ValueError('page_size 必须在1–100')
     for budget in (max_search_requests,max_unique_posts,max_runtime_minutes):
@@ -31,13 +31,14 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
     run_id = task['run_id']
     guard = getattr(api,'guard',None)
     if guard:
-        guard.should_stop = should_stop
+        guard.should_stop = gate_should_stop or should_stop
     seen_cursors = {r[0] for r in store.conn.execute('SELECT output_cursor_hash FROM page_audit WHERE task_id=? AND output_cursor_hash IS NOT NULL',(task_id,))}
     seen_pages = {r[0] for r in store.conn.execute('SELECT fingerprint FROM page_audit WHERE task_id=?',(task_id,))}
     previous = store.conn.execute('SELECT b.last_created_at FROM page_time_bounds b JOIN page_audit a USING(page_id) WHERE a.task_id=? AND b.last_created_at IS NOT NULL ORDER BY page_id DESC LIMIT 1',(task_id,)).fetchone()
     previous_last_time = previous[0] if previous else None
     stagnant = 0
     retry = 0
+    committed = 0
     while True:
         task = store.task(task_id)
         run = dict(store.conn.execute('SELECT * FROM runs WHERE run_id=?',(run_id,)).fetchone())
@@ -54,13 +55,14 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
         store.set_state(task_id,'running')
         with store.conn:
             store.conn.execute('UPDATE runs SET search_requests=search_requests+1 WHERE run_id=?',(run_id,))
+            category = 'probe_search_calls' if task['page_count'] == 0 else 'pagination_search_calls'
+            store.conn.execute('UPDATE request_metrics SET logical_search_calls=logical_search_calls+1,' + category + '=' + category + '+1 WHERE run_id=?',(run_id,))
         started = time.monotonic()
         try:
             response = api.search(params)
         except Exception as exc:
             kind = error_kind(exc)
-            with store.conn:
-                store.conn.execute('INSERT INTO errors(run_id,task_id,kind,created_at) VALUES(?,?,?,?)',(run_id,task_id,kind,datetime.now(utc_timezone.utc).isoformat()))
+            store.record_error(run_id,task_id,kind,getattr(exc,'diagnostic',None))
             if kind in ('timeout','network','temporary_server') and retry < 2:
                 retry += 1
                 # Polling makes a pause responsive during backoff.
@@ -71,7 +73,7 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
                         break
                     sleep(0.1)
                 continue
-            state = 'paused_access' if kind in ('access_denied_403','rate_limited_429','authentication_401','access_challenge') else 'partial' if kind == 'paused_by_user' else 'failed'
+            state = 'paused_access' if kind in ('access_denied_403','rate_limited_429','authentication_401','access_challenge','server_retry_wait') else 'partial' if kind == 'paused_by_user' else 'failed'
             store.set_state(task_id,state,kind)
             break
         retry = 0
@@ -112,6 +114,8 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
         if previous_last_time and times and parse_time(previous_last_time) < parse_time(times[0]):
             anomaly = anomaly or 'nonmonotonic_declared_time_across_pages'
         task_new,_ = store.record_page(task_id,records,cursor,hits,fingerprint,time.monotonic()-started,anomaly)
+        committed += 1
+        on_page()
         if times:
             previous_last_time = times[-1]
         stagnant = stagnant+1 if not task_new else 0
@@ -120,6 +124,9 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
             break
         if not cursor:
             finish_task(store, task_id)
+            break
+        if max_pages is not None and committed >= max_pages:
+            store.set_state(task_id,'partial','probe_ready')
             break
         seen_pages.add(fingerprint)
         seen_cursors.add(cursor_hash(cursor))
@@ -133,7 +140,9 @@ def finish_task(store, task_id):
         state,reason = 'empty_reported',None
     elif any(v is None for v in totals):
         state,reason = 'exhausted_unverified','hits_total_missing'
-    elif len(set(totals)) > 1 or count != totals[-1]:
+    elif len(set(totals)) > 1:
+        state,reason = 'exhausted_unverified','hits_total_changed'
+    elif count != totals[-1]:
         state,reason = 'incomplete','reported_count_discrepancy'
     else:
         state,reason = 'complete_reported',None

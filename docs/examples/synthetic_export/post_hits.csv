@@ -1,0 +1,5 @@
+﻿post_uri,task_id,run_id,page_id,keyword_id
+at://did:plc:synthetic00000000/app.bsky.feed.post/synthetic000000000,1,1,1,primary
+at://did:plc:synthetic00000000/app.bsky.feed.post/synthetic000000000,2,1,2,secondary
+at://did:plc:synthetic00000001/app.bsky.feed.post/synthetic000000001,1,1,1,primary
+at://did:plc:synthetic00000002/app.bsky.feed.post/synthetic000000002,1,1,1,primary

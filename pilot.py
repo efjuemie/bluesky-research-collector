@@ -61,6 +61,8 @@ def make_plan(stage, queries=None, low_start='2026-10-15T04:00:00Z',
         for target in (200, 1000):
             add('%s条独立有效候选持续测试' % target, queries[0],
                 '2026-11-03T05:00:00Z', KEY_END, target=target)
+    elif stage == 'T3':
+        add('近万条候选窗口专项正常分页（不自动扩展）',queries[0],iso(utc(KEY_END)-timedelta(hours=1)) if key_start==KEY_START else key_start,key_end)
     elif stage == 'A5':
         if len(queries) < 2:
             raise ValueError('A5 至少需要两个不同关键词')
@@ -110,8 +112,8 @@ def positive(value):
 
 def parser():
     p = argparse.ArgumentParser(description='Phase A 官方API预实验；真实请求前必须交互授权')
-    p.add_argument('command', nargs='?', choices=['collect', 'resume-access'], default='collect')
-    p.add_argument('--stage', choices=['A1', 'A2', 'A3', 'A4', 'A5'], default='A1')
+    p.add_argument('command', nargs='?', choices=['collect', 'resume-access', 'diagnose'], default='collect')
+    p.add_argument('--stage', choices=['A1', 'A2', 'A3', 'A4', 'A5', 'T3'], default='A1')
     p.add_argument('--plan', action='store_true', help='只打印计划，不读凭据、不联网')
     p.add_argument('--query', action='append', help='每次一个原始查询；可重复提供')
     p.add_argument('--max-requests', type=int, default=20, help='本次所有测试合计搜索请求预算，默认20')
@@ -125,6 +127,7 @@ def parser():
     p.add_argument('--key-start', default=KEY_START)
     p.add_argument('--key-end', default=KEY_END)
     p.add_argument('--slice-minutes', type=int, default=10)
+    p.add_argument('--prior-stages-reviewed',action='store_true',help='T3前研究者已复核A1–A5及访问条件；不等于程序验证通过')
     p.add_argument('--configure', action='store_true', help='本地录入或替换App Password')
     p.add_argument('--study-start', default=STUDY_START, help='独立研究纳入下界，默认10月1日美国东部零点')
     p.add_argument('--study-end', default=STUDY_END, help='独立研究纳入排他上界，默认11月16日美国东部零点')
@@ -171,6 +174,8 @@ def task_outcome(stage, item, result, valid_count):
         return 'task_failed'
     if state in ('incomplete', 'exhausted_unverified'):
         return 'coverage_requires_review'
+    if stage == 'T3' and any((result.get(key) or 0) >= 10000 for key in ('hits_first','hits_last')):
+        return 'saturation_not_validated'
     if stage == 'A4':
         return 'target_reached' if valid_count >= item['target'] else 'target_not_reached'
     if stage == 'A1' and result.get('page_count', 0) >= 1:
@@ -183,6 +188,10 @@ def task_outcome(stage, item, result, valid_count):
 def main(argv=None, ask=input, secret=getpass):
     p = parser()
     args = p.parse_args(argv)
+    if args.command == 'diagnose':
+        from collector.diagnostics import offline_diagnose
+        print(json.dumps(offline_diagnose(ROOT),ensure_ascii=False,indent=2))
+        return 0
     if args.command == 'resume-access':
         return resume_access(ROOT / 'config', ask)
     if args.max_requests <= 0 or args.slice_minutes <= 0:
@@ -208,9 +217,14 @@ def main(argv=None, ask=input, secret=getpass):
                       'max_search_requests': args.max_requests,
                       'study_start': study_start, 'study_end': study_end,
                       'max_runtime_minutes': args.max_minutes}, ensure_ascii=False, indent=2))
+    if args.stage == 'T3':
+        print('T3只处理上述单个明确窗口；candidate_max_hits=9999，validated_max_hits尚待真实证据。')
     print('历史385/200/38仅作参照；当前实际结果可能不同。搜索命中不等于主题相关性已核验。')
     if args.plan:
         return 0
+    if args.stage == 'T3' and not args.prior_stages_reviewed:
+        print('T3须先复核A1–A5及访问条件，使用 --prior-stages-reviewed 显式确认；未读取凭据、未联网。')
+        return 1
     print('将读取本机凭据并向官方API发起真实请求。403/429将停止。')
     print('A1会重新创建客户端以检查会话恢复；请求预算仅计搜索，认证另计。')
     if ask('仅当同意以上计划及预算时输入“同意真实请求”：').strip() != '同意真实请求':
@@ -221,15 +235,6 @@ def main(argv=None, ask=input, secret=getpass):
     from collector.storage import Store
     from collector.worker import collect_task
     private = ROOT / 'config'
-    if args.configure or not (private / 'credentials.local.json').exists():
-        print('App Password 将明文保存在本机私有文件；请勿输入主账号密码或将秘密发到聊天。')
-        handle = ask('Bluesky Handle：').strip()
-        password = secret('App Password（隐藏输入）：').strip()
-        if not handle or not password:
-            print('凭据不可为空；未发起请求。')
-            return 1
-        save_credentials(private, handle, password)
-        del password
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     destination = ROOT / 'projects' / args.project / stamp
     destination.mkdir(parents=True, exist_ok=False)
@@ -253,7 +258,16 @@ def main(argv=None, ask=input, secret=getpass):
         api = BlueskyAPI(private, network={'proxy_mode': args.proxy_mode,
                          'proxy_url': args.proxy_url, 'request_interval_seconds': args.interval})
         api.guard.should_stop = budget.exhausted
-        api.login()
+        if args.configure or not (private/'credentials.local.json').exists():
+            print('将验证候选凭据；只有登录成功才替换本机凭据和旧会话。App Password以明文私有文件保存。')
+            handle=ask('Bluesky Handle：')
+            password=secret('App Password（隐藏输入）：')
+            try:
+                api.configure_credentials(handle,password)
+            finally:
+                del password
+        else:
+            api.login()
         report['first_session_mode'] = getattr(api, 'session_mode', 'unobserved')
         if args.stage == 'A1' and not budget.exhausted():
             capture_api_counts()
@@ -293,6 +307,10 @@ def main(argv=None, ask=input, secret=getpass):
             database_times[name][1] = budget.clock()
             outcome = task_outcome(args.stage, item, dict(result), store.valid_count(run_id))
             report['tasks'][-1]['outcome'] = outcome
+            if result.get('diagnostic'):
+                report['diagnostic']=result['diagnostic']
+                report['safe_error_kind']=result['diagnostic'].get('safe_error_kind')
+                print(json.dumps(result['diagnostic'],ensure_ascii=False,indent=2))
             if outcome not in ('target_reached', 'single_page_observed', 'reported_pagination_finished'):
                 report['stop_reason'] = 'budget_exhausted' if budget.exhausted() else outcome
                 break
@@ -305,7 +323,9 @@ def main(argv=None, ask=input, secret=getpass):
         report['error_class'] = type(exc).__name__
         if hasattr(exc, 'kind'):
             report['safe_error_kind'] = exc.kind
-        print('预实验已停止；请查看脱敏审计。错误类型：' + type(exc).__name__)
+        from collector.diagnostics import safe_diagnostic
+        report['diagnostic'] = getattr(exc,'diagnostic',safe_diagnostic(getattr(exc,'kind','local_error')))
+        print(json.dumps(report['diagnostic'],ensure_ascii=False,indent=2))
     finally:
         if api is not None:
             capture_api_counts()
@@ -345,8 +365,14 @@ def main(argv=None, ask=input, secret=getpass):
                     report['stop_reason'] = 'export_failed'
                     with store.conn:
                         store.conn.execute("UPDATE runs SET state='export_failed' WHERE run_id=?", (run_id,))
+            if args.stage == 'T3':
+                report.setdefault('page_observations',{})[name]=[dict(row) for row in store.conn.execute('SELECT * FROM page_audit WHERE run_id=?',(run_id,))]
             store.close()
         report_path = destination / 'pilot_report.json'
+        if args.stage == 'T3':
+            report['candidate_max_hits']=9999
+            report['validated_max_hits']=None
+            report['threshold_promotion']='不自动提升；研究者需复核完整分页、逐页计数、时间质量及访问条件'
         report['phase_a_acceptance'] = '需研究者复核真实结果；程序流程结束不表示实测验收通过'
         report['exit_code'] = 0 if report['stop_reason'] == 'planned_observations_finished' else 1
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')

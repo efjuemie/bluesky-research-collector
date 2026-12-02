@@ -1,0 +1,2 @@
+# Preserve generated CSV bytes and their manifest checksums, including CRLF.
+docs/examples/synthetic_export/**/*.csv -text whitespace=cr-at-eol

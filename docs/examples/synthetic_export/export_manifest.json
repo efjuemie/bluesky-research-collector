@@ -1,0 +1,743 @@
+{
+  "kind": "research_export",
+  "snapshot_at_utc": "2026-12-02T08:52:04.935199+00:00",
+  "schema_version": 4,
+  "filters": {
+    "run_id": 1,
+    "keywords": null,
+    "start": null,
+    "end": null,
+    "valid_only": true,
+    "text_only": false
+  },
+  "files": {
+    "posts.csv": {
+      "rows": 3,
+      "sha256": "4f7156d8c0c59611fe3f0a495909d73d73c52c1ee23150e20df068ae53a1629f",
+      "columns": [
+        "post_uri",
+        "post_cid",
+        "post_url",
+        "text",
+        "created_at_raw",
+        "created_at_utc",
+        "created_at_local",
+        "indexed_at",
+        "time_quality",
+        "query_time_quality",
+        "indexed_delta_seconds",
+        "minute_bucket_utc",
+        "author_did",
+        "author_handle",
+        "author_display_name",
+        "author_created_at",
+        "author_labels_json",
+        "like_count",
+        "reply_count",
+        "repost_count",
+        "quote_count",
+        "langs_json",
+        "hashtags_json",
+        "urls_json",
+        "mentions_json",
+        "alt_texts_json",
+        "is_reply",
+        "reply_parent_uri",
+        "reply_root_uri",
+        "reply_parent_cid",
+        "reply_root_cid",
+        "reply_parent_did",
+        "is_quote",
+        "quote_uri",
+        "quote_author_did",
+        "has_media",
+        "embed_type",
+        "valid",
+        "text_valid",
+        "topic_review_status",
+        "keyword_ids_json",
+        "matched_keywords_json",
+        "keyword_count",
+        "source_count"
+      ]
+    },
+    "posts.xlsx": {
+      "rows": 3,
+      "sha256": "e01b5ddb71965889e413ecea58a26bd2626642a70ce95ad1d01252317f60d67a",
+      "columns": [
+        "post_uri",
+        "post_cid",
+        "post_url",
+        "text",
+        "created_at_raw",
+        "created_at_utc",
+        "created_at_local",
+        "indexed_at",
+        "time_quality",
+        "query_time_quality",
+        "indexed_delta_seconds",
+        "minute_bucket_utc",
+        "author_did",
+        "author_handle",
+        "author_display_name",
+        "author_created_at",
+        "author_labels_json",
+        "like_count",
+        "reply_count",
+        "repost_count",
+        "quote_count",
+        "langs_json",
+        "hashtags_json",
+        "urls_json",
+        "mentions_json",
+        "alt_texts_json",
+        "is_reply",
+        "reply_parent_uri",
+        "reply_root_uri",
+        "reply_parent_cid",
+        "reply_root_cid",
+        "reply_parent_did",
+        "is_quote",
+        "quote_uri",
+        "quote_author_did",
+        "has_media",
+        "embed_type",
+        "valid",
+        "text_valid",
+        "topic_review_status",
+        "keyword_ids_json",
+        "matched_keywords_json",
+        "keyword_count",
+        "source_count"
+      ],
+      "sheets": {
+        "posts_1": 3
+      }
+    },
+    "post_keywords.csv": {
+      "rows": 4,
+      "sha256": "3708a28814aa0bff5f7abfcdad78302761f910f54be0f9baf8f94239674519d6",
+      "columns": [
+        "post_uri",
+        "keyword_id",
+        "q",
+        "first_run",
+        "last_run",
+        "source_count"
+      ]
+    },
+    "post_keywords.xlsx": {
+      "rows": 4,
+      "sha256": "aa7891c0dbb9416a73a6b95d696ac1506b03559359520f2420945266cf703276",
+      "columns": [
+        "post_uri",
+        "keyword_id",
+        "q",
+        "first_run",
+        "last_run",
+        "source_count"
+      ],
+      "sheets": {
+        "post_keywords_1": 4
+      }
+    },
+    "by_keyword/合成primary__986a1b7135f4.csv": {
+      "rows": 3,
+      "sha256": "45a5a042e6514503a44515cc354d1e0a9db2c2aa8f1f7fc1f615ee48a8b9c3c5",
+      "columns": [
+        "post_uri",
+        "post_cid",
+        "post_url",
+        "text",
+        "created_at_raw",
+        "created_at_utc",
+        "created_at_local",
+        "indexed_at",
+        "time_quality",
+        "query_time_quality",
+        "indexed_delta_seconds",
+        "minute_bucket_utc",
+        "author_did",
+        "author_handle",
+        "author_display_name",
+        "author_created_at",
+        "author_labels_json",
+        "like_count",
+        "reply_count",
+        "repost_count",
+        "quote_count",
+        "langs_json",
+        "hashtags_json",
+        "urls_json",
+        "mentions_json",
+        "alt_texts_json",
+        "is_reply",
+        "reply_parent_uri",
+        "reply_root_uri",
+        "reply_parent_cid",
+        "reply_root_cid",
+        "reply_parent_did",
+        "is_quote",
+        "quote_uri",
+        "quote_author_did",
+        "has_media",
+        "embed_type",
+        "valid",
+        "text_valid",
+        "topic_review_status",
+        "keyword_ids_json",
+        "matched_keywords_json",
+        "keyword_count",
+        "source_count",
+        "query_keyword"
+      ]
+    },
+    "by_keyword/合成primary__986a1b7135f4.xlsx": {
+      "rows": 3,
+      "sha256": "3ece3862c8ac2b861c395e828785aaaee492b04c9636ca431a3b42d93d60d9d1",
+      "columns": [
+        "post_uri",
+        "post_cid",
+        "post_url",
+        "text",
+        "created_at_raw",
+        "created_at_utc",
+        "created_at_local",
+        "indexed_at",
+        "time_quality",
+        "query_time_quality",
+        "indexed_delta_seconds",
+        "minute_bucket_utc",
+        "author_did",
+        "author_handle",
+        "author_display_name",
+        "author_created_at",
+        "author_labels_json",
+        "like_count",
+        "reply_count",
+        "repost_count",
+        "quote_count",
+        "langs_json",
+        "hashtags_json",
+        "urls_json",
+        "mentions_json",
+        "alt_texts_json",
+        "is_reply",
+        "reply_parent_uri",
+        "reply_root_uri",
+        "reply_parent_cid",
+        "reply_root_cid",
+        "reply_parent_did",
+        "is_quote",
+        "quote_uri",
+        "quote_author_did",
+        "has_media",
+        "embed_type",
+        "valid",
+        "text_valid",
+        "topic_review_status",
+        "keyword_ids_json",
+        "matched_keywords_json",
+        "keyword_count",
+        "source_count",
+        "query_keyword"
+      ],
+      "sheets": {
+        "合成primary__986a1b7135f4_1": 3
+      }
+    },
+    "by_keyword/合成secondary__c0f69e19ba25.csv": {
+      "rows": 1,
+      "sha256": "be590c6f96eaff30aef62b5a59f48228836c0ea59b2c934087fe6b2961f4a6e4",
+      "columns": [
+        "post_uri",
+        "post_cid",
+        "post_url",
+        "text",
+        "created_at_raw",
+        "created_at_utc",
+        "created_at_local",
+        "indexed_at",
+        "time_quality",
+        "query_time_quality",
+        "indexed_delta_seconds",
+        "minute_bucket_utc",
+        "author_did",
+        "author_handle",
+        "author_display_name",
+        "author_created_at",
+        "author_labels_json",
+        "like_count",
+        "reply_count",
+        "repost_count",
+        "quote_count",
+        "langs_json",
+        "hashtags_json",
+        "urls_json",
+        "mentions_json",
+        "alt_texts_json",
+        "is_reply",
+        "reply_parent_uri",
+        "reply_root_uri",
+        "reply_parent_cid",
+        "reply_root_cid",
+        "reply_parent_did",
+        "is_quote",
+        "quote_uri",
+        "quote_author_did",
+        "has_media",
+        "embed_type",
+        "valid",
+        "text_valid",
+        "topic_review_status",
+        "keyword_ids_json",
+        "matched_keywords_json",
+        "keyword_count",
+        "source_count",
+        "query_keyword"
+      ]
+    },
+    "by_keyword/合成secondary__c0f69e19ba25.xlsx": {
+      "rows": 1,
+      "sha256": "27b14180df1c1087aaa8ab2f433fc6a19af01fd9f077a8804cf929a4037aad7b",
+      "columns": [
+        "post_uri",
+        "post_cid",
+        "post_url",
+        "text",
+        "created_at_raw",
+        "created_at_utc",
+        "created_at_local",
+        "indexed_at",
+        "time_quality",
+        "query_time_quality",
+        "indexed_delta_seconds",
+        "minute_bucket_utc",
+        "author_did",
+        "author_handle",
+        "author_display_name",
+        "author_created_at",
+        "author_labels_json",
+        "like_count",
+        "reply_count",
+        "repost_count",
+        "quote_count",
+        "langs_json",
+        "hashtags_json",
+        "urls_json",
+        "mentions_json",
+        "alt_texts_json",
+        "is_reply",
+        "reply_parent_uri",
+        "reply_root_uri",
+        "reply_parent_cid",
+        "reply_root_cid",
+        "reply_parent_did",
+        "is_quote",
+        "quote_uri",
+        "quote_author_did",
+        "has_media",
+        "embed_type",
+        "valid",
+        "text_valid",
+        "topic_review_status",
+        "keyword_ids_json",
+        "matched_keywords_json",
+        "keyword_count",
+        "source_count",
+        "query_keyword"
+      ],
+      "sheets": {
+        "合成secondary__c0f69e19ba2_1": 1
+      }
+    },
+    "slice_coverage.csv": {
+      "rows": 2,
+      "sha256": "8fe78cb4a55936f6286915cade7efb29c0e351c70fae6be9d0a79285e41c61da",
+      "columns": [
+        "task_id",
+        "run_id",
+        "keyword_id",
+        "q",
+        "since",
+        "until",
+        "lang",
+        "state",
+        "cursor",
+        "page_count",
+        "hits_first",
+        "hits_last",
+        "reason",
+        "parent_task_id",
+        "local_date",
+        "depth",
+        "probe_source",
+        "rule_version",
+        "initial_minutes"
+      ]
+    },
+    "slice_coverage.xlsx": {
+      "rows": 2,
+      "sha256": "f07e0903530f37deb4563e198fbe2aca6d17c69c745c711f2b8e2010bf043687",
+      "columns": [
+        "task_id",
+        "run_id",
+        "keyword_id",
+        "q",
+        "since",
+        "until",
+        "lang",
+        "state",
+        "cursor",
+        "page_count",
+        "hits_first",
+        "hits_last",
+        "reason",
+        "parent_task_id",
+        "local_date",
+        "depth",
+        "probe_source",
+        "rule_version",
+        "initial_minutes"
+      ],
+      "sheets": {
+        "slice_coverage_1": 2
+      }
+    },
+    "page_audit.csv": {
+      "rows": 2,
+      "sha256": "44df903bcc4c8ebc76779c1372ee223c1d2e6d8ffc811987e7bbb1ae7c32dc1f",
+      "columns": [
+        "page_id",
+        "run_id",
+        "task_id",
+        "page_number",
+        "input_cursor_hash",
+        "output_cursor_hash",
+        "fingerprint",
+        "returned_count",
+        "task_new",
+        "global_new",
+        "hits_total",
+        "http_status",
+        "elapsed_seconds",
+        "observed_at",
+        "anomaly"
+      ]
+    },
+    "page_audit.xlsx": {
+      "rows": 2,
+      "sha256": "d08b966d0c1d4d6a87b412d0fc1fa12ca6e69ae9d0b3f54b7f137f3d56a79ea2",
+      "columns": [
+        "page_id",
+        "run_id",
+        "task_id",
+        "page_number",
+        "input_cursor_hash",
+        "output_cursor_hash",
+        "fingerprint",
+        "returned_count",
+        "task_new",
+        "global_new",
+        "hits_total",
+        "http_status",
+        "elapsed_seconds",
+        "observed_at",
+        "anomaly"
+      ],
+      "sheets": {
+        "page_audit_1": 2
+      }
+    },
+    "errors.csv": {
+      "rows": 0,
+      "sha256": "51aaf25698ccc6fa750b2ff02fc1a432b45ccde4a010a3aff9d746ef288d4d8d",
+      "columns": [
+        "error_id",
+        "run_id",
+        "task_id",
+        "kind",
+        "created_at",
+        "diagnostic_json"
+      ]
+    },
+    "errors.xlsx": {
+      "rows": 0,
+      "sha256": "b10a243456dcf2ad2bda704f6603b81c8286cd88ab98c9d16f3d78d98f1e7b58",
+      "columns": [
+        "error_id",
+        "run_id",
+        "task_id",
+        "kind",
+        "created_at",
+        "diagnostic_json"
+      ],
+      "sheets": {
+        "data_1": 0
+      }
+    },
+    "run_summary.csv": {
+      "rows": 1,
+      "sha256": "046dd0670ceeb007b33f68f4482d4619cccbfa805049c444335aff628bcf2ca0",
+      "columns": [
+        "run_id",
+        "config_id",
+        "started_at",
+        "state",
+        "search_requests",
+        "reason"
+      ]
+    },
+    "run_summary.xlsx": {
+      "rows": 1,
+      "sha256": "e53df04578761ea79c0346862ed276fdfb6f3f4e0186de3733002e2a197b345f",
+      "columns": [
+        "run_id",
+        "config_id",
+        "started_at",
+        "state",
+        "search_requests",
+        "reason"
+      ],
+      "sheets": {
+        "run_summary_1": 1
+      }
+    },
+    "request_metrics.csv": {
+      "rows": 0,
+      "sha256": "1cadf66adf040c0d5101d340b6d3659eb844adf12b9a86e59ba4ddf090241558",
+      "columns": [
+        "run_id",
+        "probe_search_calls",
+        "pagination_search_calls",
+        "logical_search_calls",
+        "http_calls",
+        "login_calls",
+        "refresh_calls",
+        "failed_calls"
+      ]
+    },
+    "request_metrics.xlsx": {
+      "rows": 0,
+      "sha256": "d2e00c72e3902020eedab259fc4457cb8b3136e6475d592b9654e85fcab66394",
+      "columns": [
+        "run_id",
+        "probe_search_calls",
+        "pagination_search_calls",
+        "logical_search_calls",
+        "http_calls",
+        "login_calls",
+        "refresh_calls",
+        "failed_calls"
+      ],
+      "sheets": {
+        "data_1": 0
+      }
+    },
+    "keyword_summary.csv": {
+      "rows": 2,
+      "sha256": "e1bdbfb28946a10cee24aa1a0ae6588392e6a19d634c77b9d271718aa9f9914b",
+      "columns": [
+        "keyword_id",
+        "q",
+        "unique_posts",
+        "sources",
+        "authors",
+        "overlap_posts",
+        "returned_with_duplicates",
+        "global_new_received",
+        "reported_finished_windows"
+      ]
+    },
+    "keyword_summary.xlsx": {
+      "rows": 2,
+      "sha256": "fc231f8c4f283f07cc50d6219630805eb76bca759681d09add46dcd68ab34c7d",
+      "columns": [
+        "keyword_id",
+        "q",
+        "unique_posts",
+        "sources",
+        "authors",
+        "overlap_posts",
+        "returned_with_duplicates",
+        "global_new_received",
+        "reported_finished_windows"
+      ],
+      "sheets": {
+        "keyword_summary_1": 2
+      }
+    },
+    "daily_keyword_counts.csv": {
+      "rows": 2,
+      "sha256": "8821979df129147578b9a99c877275e5c6326a05bd88c56317032e2f0d76c27d",
+      "columns": [
+        "keyword_id",
+        "q",
+        "local_date",
+        "unique_posts"
+      ]
+    },
+    "daily_keyword_counts.xlsx": {
+      "rows": 2,
+      "sha256": "eef7368f37642c19fcf71d1e390de680bd81b0d38364d94a6ac25fa08d6de59c",
+      "columns": [
+        "keyword_id",
+        "q",
+        "local_date",
+        "unique_posts"
+      ],
+      "sheets": {
+        "daily_keyword_counts_1": 2
+      }
+    },
+    "field_coverage.csv": {
+      "rows": 44,
+      "sha256": "a968bca042634261afcae0719a21a41692b0c4003a3b6c60da6e4c9ce34bd3a5",
+      "columns": [
+        "field",
+        "non_null",
+        "rows",
+        "fraction"
+      ]
+    },
+    "field_coverage.xlsx": {
+      "rows": 44,
+      "sha256": "bbdcd2e7ca270e705a6d5f57c1ca73642ee819ab0fb71a6fe3eb237cbfff3a05",
+      "columns": [
+        "field",
+        "non_null",
+        "rows",
+        "fraction"
+      ],
+      "sheets": {
+        "field_coverage_1": 44
+      }
+    },
+    "time_quality.csv": {
+      "rows": 1,
+      "sha256": "2ca37e31e739e715c331a97b3e3b5863408784089f8e15292561016f01b55a1d",
+      "columns": [
+        "time_quality",
+        "unique_posts"
+      ]
+    },
+    "time_quality.xlsx": {
+      "rows": 1,
+      "sha256": "8d4c529d99083508db9f688bbf64c14d504875ca740b3944dd192d5150af7a9c",
+      "columns": [
+        "time_quality",
+        "unique_posts"
+      ],
+      "sheets": {
+        "time_quality_1": 1
+      }
+    },
+    "daily_counts.csv": {
+      "rows": 1,
+      "sha256": "0cf8c0564f8f8d979f92f1b7714d4da6f1f31ac23b34b769f9f7db95143842a7",
+      "columns": [
+        "local_date",
+        "unique_posts",
+        "coverage_note"
+      ]
+    },
+    "daily_counts.xlsx": {
+      "rows": 1,
+      "sha256": "96c071d6dae8b70ebfbd212a627a0558bb5153a0ae6c9819c8c25b5cca17e26f",
+      "columns": [
+        "local_date",
+        "unique_posts",
+        "coverage_note"
+      ],
+      "sheets": {
+        "daily_counts_1": 1
+      }
+    },
+    "daily_coverage.csv": {
+      "rows": 1,
+      "sha256": "549bee4442a1f5afca6a1e85b8890dec5b751bb4e873bc3ddbd5ae58efe4d4bd",
+      "columns": [
+        "run_id",
+        "keyword_id",
+        "research_phase",
+        "local_date",
+        "since",
+        "until",
+        "planned_seconds",
+        "verified_seconds",
+        "plan_contiguous",
+        "status"
+      ]
+    },
+    "daily_coverage.xlsx": {
+      "rows": 1,
+      "sha256": "d9ae9e604a7020cf382105b930e5baa514c3d26b27f87640d781e3e2bf9c295a",
+      "columns": [
+        "run_id",
+        "keyword_id",
+        "research_phase",
+        "local_date",
+        "since",
+        "until",
+        "planned_seconds",
+        "verified_seconds",
+        "plan_contiguous",
+        "status"
+      ],
+      "sheets": {
+        "daily_coverage_1": 1
+      }
+    },
+    "post_hits.csv": {
+      "rows": 4,
+      "sha256": "9022d3f6bfe7394d0e062aea77b0406cdafa478f736eefc8f62dd0a00e5f8736",
+      "columns": [
+        "post_uri",
+        "task_id",
+        "run_id",
+        "page_id",
+        "keyword_id"
+      ]
+    },
+    "post_hits.xlsx": {
+      "rows": 4,
+      "sha256": "4a406b09b9c320a126adfd8270f2ffe0ecab24a0f3c04258d43e88892cc281a4",
+      "columns": [
+        "post_uri",
+        "task_id",
+        "run_id",
+        "page_id",
+        "keyword_id"
+      ],
+      "sheets": {
+        "post_hits_1": 4
+      }
+    }
+  },
+  "keyword_file_map": {
+    "合成primary__986a1b7135f4.csv": {
+      "keyword_id": "primary",
+      "q": "合成primary"
+    },
+    "合成primary__986a1b7135f4.xlsx": {
+      "keyword_id": "primary",
+      "q": "合成primary"
+    },
+    "合成secondary__c0f69e19ba25.csv": {
+      "keyword_id": "secondary",
+      "q": "合成secondary"
+    },
+    "合成secondary__c0f69e19ba25.xlsx": {
+      "keyword_id": "secondary",
+      "q": "合成secondary"
+    }
+  },
+  "partial": false,
+  "null": "空字段为NULL；0保持0；CSV空字符串与NULL需结合JSON/质量判断",
+  "time": "声明时间，半开区间[start,end)；内容为最新观测，来源/有效性按所选run",
+  "validity_source": "post_run_quality",
+  "audit_scope": "与日期过滤相交的任务保留原始窗口；daily_coverage按过滤边界裁剪；请求计数为所选run整体计数",
+  "formula_protection": "CSV危险前缀可逆添加一个单引号；XLSX所有文本强制字符串",
+  "long_values": "XLSX超长或XML不可表示字符的单元格用编号引用完整long_values.jsonl；CSV保留完整正文",
+  "coverage_warning": "正常分页不是平台全量保证；主题相关性默认未审核；缺失窗口不补零"
+}

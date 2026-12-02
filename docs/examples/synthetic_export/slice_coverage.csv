@@ -1,0 +1,3 @@
+﻿task_id,run_id,keyword_id,q,since,until,lang,state,cursor,page_count,hits_first,hits_last,reason,parent_task_id,local_date,depth,probe_source,rule_version,initial_minutes
+1,1,primary,合成primary,2026-11-04T04:00:00Z,2026-11-04T05:00:00Z,,complete_reported,,1,3,3,,,,,,,
+2,1,secondary,合成secondary,2026-11-04T04:00:00Z,2026-11-04T05:00:00Z,,complete_reported,,1,3,3,,,,,,,

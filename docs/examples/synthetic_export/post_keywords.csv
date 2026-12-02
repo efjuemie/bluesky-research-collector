@@ -1,0 +1,5 @@
+﻿post_uri,keyword_id,q,first_run,last_run,source_count
+at://did:plc:synthetic00000000/app.bsky.feed.post/synthetic000000000,primary,合成primary,1,1,1
+at://did:plc:synthetic00000000/app.bsky.feed.post/synthetic000000000,secondary,合成secondary,1,1,1
+at://did:plc:synthetic00000001/app.bsky.feed.post/synthetic000000001,primary,合成primary,1,1,1
+at://did:plc:synthetic00000002/app.bsky.feed.post/synthetic000000002,primary,合成primary,1,1,1

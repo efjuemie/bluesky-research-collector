@@ -1,16 +1,16 @@
-# Phase A 数据字典
+# 数据字典与导出口径
 
-此文档对应当前预实验 SQLite schema 2 和 CSV 实现，不表示任务书的完整 P0 已实现。数据库 `PRAGMA user_version=2`；运行时间用于审计，不能作为帖子发布时间。真实采集数据、凭据、会话和导出不应进入 Git。
+此文档对应当前 SQLite schema 4 和 CSV／XLSX 实现，不表示任务书的完整 P0 已实现。数据库 `PRAGMA user_version=4`；运行时间用于审计，不能作为帖子发布时间。真实采集数据、凭据、会话和导出不应进入 Git。
 
 ## SQLite 表与关系
 
 | 表 | 主键 / 主要列 | 当前语义 |
 |---|---|---|
-| `project_meta` | `key`, `value` | 预留项目元数据键值表。Phase A 未实现完整项目管理。 |
+| `project_meta` | `key`, `value` | 预留项目元数据键值表。项目元数据；项目目录隔离。 |
 | `config_versions` | `config_id`; `snapshot_json`, `hash` | 白名单配置快照和 SHA-256；相同快照复用版本；无账号密码、代理凭据和会话。 |
 | `runs` | `run_id`; `config_id`, `started_at`, `state`, `search_requests`, `reason` | 一次运行；搜索请求数不等于可观测 HTTP 总数。 |
 | `keywords` | `keyword_id`; `q` | 稳定关键词 ID 和原始查询。相同 ID 不可改成另一查询。 |
-| `tasks` | `task_id`; `run_id`, `keyword_id`, `q`, `since`, `until`, `lang`, `state`, `cursor`, `page_count`, `hits_first`, `hits_last`, `reason` | 一个运行内的关键词×UTC窗口×语言。保存服务端原始 opaque cursor；不从时间推算。当前 schema 未拆分逻辑/实际查询窗口或父子任务。 |
+| `tasks` | `task_id`; `run_id`, `keyword_id`, `q`, `since`, `until`, `lang`, `state`, `cursor`, `page_count`, `hits_first`, `hits_last`, `reason` | 一个运行内的关键词×UTC窗口×语言。保存服务端原始 opaque cursor；不从时间推算。父子关系和自然日由task_plans/daily_plans关联；原查询边界保留。 |
 | `posts` | `post_uri`; `author_did`, `created_at_utc`, `valid`, `text_valid`, `data_json`, `observed_at` | 全库一 URI 一行；结构化全字段置于 `data_json`，常用字段单列索引。`observed_at` 为最新页入库时间。 |
 | `post_keyword` | `(post_uri, keyword_id)`; `first_run`, `last_run`, `hit_count` | 全库来源关联。`hit_count` 计首次出现于不同 task 的次数，同 task 重复页不递增；不是原始返回次数。 |
 | `post_hits` | `(post_uri, task_id)`; `run_id`, `page_id` | 每帖每任务保留首次来源页。不同窗口/运行有独立 task，因此可追溯；重复页仍在 `page_audit`，不会重复此关联。 |
@@ -23,6 +23,20 @@
 SQLite 启用 WAL、外键、5秒 busy timeout。`posts(author_did,created_at_utc)`、`posts(created_at_utc)`、`post_hits(task_id,post_uri)`、`tasks(state,keyword_id)`、`page_audit(run_id,task_id)` 有索引。每页的帖子 UPSERT、来源、页审计及下一 cursor 在同一事务提交；异常整页回滚。每个 Store 独立连接，项目锁防并行写入。
 
 schema 1→2迁移只新增`page_time_bounds`表，保留已有研究数据、游标和审计。旧版已提交页面没有可靠的原始首尾顺序，迁移不从最新帖子内容推造边界；只有schema 2新保存的页面参与跨页顺序检查。未知版本拒绝打开。
+
+schema 3新增：
+
+| 表 | 键 | 语义 |
+|---|---|---|
+| `daily_plans` | run_id×keyword_id×local_date | 每词自然日计划、UTC边界和根任务。 |
+| `task_plans` | task_id | 父任务、自然日、深度、探测来源、规则版本及初始粒度。 |
+| `run_control` | run_id | 冻结配置、累计活跃秒数和检查点。配置不含账号秘密。 |
+| `request_metrics` | run_id | 探测、分页、逻辑调用、HTTP、登录、刷新及失败计数。 |
+| `post_run_quality` | post_uri×run_id | 该URI在该研究运行中的结构／文本有效性，避免较晚不同研究区间覆盖旧运行的纳入口径。 |
+| `run_events` | event_id | 运行事件及安全详细信息。 |
+| `error_details`（schema4） | error_id，外键指向errors | 白名单安全诊断JSON，包括实际阶段、官方安全error code、HTTP、请求类别和可执行说明；errors导出以diagnostic_json附带。 |
+
+旧v1／v2／v3由Store迁移到当前v4前创建数据库备份、事务建表、回填能核验的运行质量并校验外键。schema4给旧错误回填legacy_unknown安全诊断，不推造历史官方错误码；原errors表不改列。导出以只读方式直接兼容旧库，不触发迁移；没有post_run_quality的旧库明确在清单标记`legacy_latest_post_quality`。
 
 ## 帖子字段（`posts.data_json` 与 CSV）
 
@@ -37,9 +51,9 @@ schema 1→2迁移只新增`page_time_bounds`表，保留已有研究数据、�
 | `created_at_raw` | 字符串 / null | `record.createdAt` 原值，完整保留声明时间精度。 |
 | `created_at_utc` | ISO 时间 / null | 声明时间转换 UTC；不以 indexedAt 替代。 |
 | `created_at_local` | ISO 时间 / null | 转换至配置时区，保留 offset。 |
-| `minute_bucket_utc` | ISO 时间 / null | UTC 向下取分钟桶；当前保存在 JSON，Phase A 主表 CSV 未输出此列。 |
+| `minute_bucket_utc` | ISO 时间 / null | UTC 向下取分钟桶；CSV／XLSX均输出。 |
 | `indexed_at` | 字符串 / null | 返回 `indexedAt` 原值，索引时间不等于声明发表时间。 |
-| `indexed_delta_seconds` | 秒数 / null | 可解析的 indexedAt 减 createdAt；当前保存在 JSON，Phase A 主表 CSV 未输出此列。 |
+| `indexed_delta_seconds` | 秒数 / null | 可解析的 indexedAt 减 createdAt；CSV／XLSX均输出。 |
 | `time_quality` | 字符串 | `ok` 或逗号分隔质量标记，包含结构问题而不限于时间问题，见下表。 |
 | `author_did` | 字符串 / null | 作者 DID，作者关联以此为准。 |
 | `author_handle`, `author_display_name` | 字符串 / null | 采到时公开作者快照，可能变更。 |
@@ -50,6 +64,10 @@ schema 1→2迁移只新增`page_time_bounds`表，保留已有研究数据、�
 | `hashtags_json` | JSON 数组字符串 | `{source,tag}` 对象；source 为 `facet` / `record` / `text`。当前保留来源重复，未跨来源统一去重；正文提取是简单 `#` 后非空白解析，可能含标点。 |
 | `urls_json` | JSON 数组字符串 | facet link 与外链卡片原始 URL，按完全相同字符串去重，未做 URL 规范化。 |
 | `mentions_json` | JSON 数组字符串 | facet mention DID，按完全相同字符串去重。 |
+| `alt_texts_json` | JSON数组字符串 | record图片／视频的可用alt text，包括recordWithMedia.media；未额外请求或下载媒体。 |
+| `reply_parent_cid`, `reply_root_cid` | 字符串 / null | record.reply直接父帖及根帖CID。 |
+| `topic_review_status` | 字符串 | 默认`unreviewed`，不把搜索命中自动认定为主题相关性审核通过。 |
+| `source_count` | 整数 | 选定run／关键词内的post_hits任务来源数，跨词任务来源可重复；与独立URI数分开。 |
 | `is_reply` | 布尔 | record.reply 是否存在。 |
 | `reply_parent_uri`, `reply_root_uri` | 字符串 / null | 直接父帖 / 回复根帖 URI。 |
 | `reply_parent_did` | 字符串 / null | 从合法父 URI 派生 DID。 |
@@ -81,13 +99,33 @@ schema 1→2迁移只新增`page_time_bounds`表，保留已有研究数据、�
 
 相同 URI 再次出现时，以新记录的非 null 值合并旧值；缺失可选标量不清空旧值。非空计数按当前观测覆盖，允许下降，不取最大值。数组/布尔/质量标记反映当前规范化结果；空数组也会覆盖旧值。可变字段是最新观测，运行过滤只限定来源，不能重建该运行历史内容快照。
 
-## CSV 产物与状态解释
+## CSV／XLSX 产物与筛选
 
-Phase A 实现 `posts.csv`（全局独立）、`by_keyword/*.csv`（逐词）、`post_keywords.csv`（来源长表）、`slice_coverage.csv`、`page_audit.csv`、`run_summary.csv`、`errors.csv` 和 `export_manifest.json`。当前未实现 XLSX、字段覆盖、每日/每分钟聚合、资料补采和完整项目管理；不能将离线 CSV 验收当作完整 P0 验收。
+正式调用：`collector.export.export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=None, start=None, end=None, valid_only=True, text_only=False, excel_safe=True)`。keywords为稳定keyword_id列表，日期为带时区ISO，半开区间[start,end)。旧`pilot_export.export_csv`命令及签名继续兼容。数据库在同一只读SQLite事务快照中完成所有来源、审计和CSV/XLSX，不对生产库做迁移／写入。文件先写临时目录，成功后发布到全新目标目录，异常清理临时文件，不覆盖已存在输出。
 
-默认 UTF-8 BOM。面向 Excel 的防护会对危险公式前缀、控制字符前缀和原始首字符单引号添加一个单引号；原始研究 CSV 可选择关闭，清单记载防护规则。字段时间保持字符串。主表与关联表来自同一只读 SQLite 快照，输出目录通过临时目录原子完成，不覆盖现有目录。
+| 输出 | 口径 |
+|---|---|
+| `posts.csv`／`posts.xlsx` | URI唯一。关键词数组、keyword_count和source_count仅由所选run／关键词来源计算；valid/text_valid按所选run的post_run_quality，跨run选中范围任一运行有效即有效；内容本身为最新公开观测，并非历史内容快照。 |
+| `by_keyword/*` | 每个关键词分别CSV／XLSX，一URI一行，加query_keyword。文件名安全化、稳定ID哈希防冲突，清单列映射。跨词相加须再按URI去重。空词集合仍有表头。 |
+| `post_keywords` | 每URI×keyword_id一行，含q、first_run、last_run和任务source_count。 |
+| `post_hits` | 保留所选帖子具体任务／页／运行来源。 |
+| `slice_coverage` | 相交或对所选声明时间记录有贡献的原始查询任务，保持实际查询边界，并关联父子层级。 |
+| `daily_coverage` | 自然日按所选日期范围裁剪，记录计划秒数、已报告核验秒数、是否连续及coverage_unknown／reported_verified；父窗口不重复计入叶覆盖。无日计划明确unknown。研究阶段仅对精确默认研究日期/时区模板附标签。 |
+| `keyword_summary` | 按词独立帖子／作者／来源数、跨词重合、任务分页返回数、执行顺序相关global_new净新增、已报告完成窗口。页面统计保留整个相交来源任务，不把它当严格日期内样本量。 |
+| `daily_counts`／`daily_keyword_counts` | 实际所选帖子按研究本地日期及各词独立URI分组。跨词总量重新去重，不简单求和；未返回或未覆盖日期不补零。 |
+| `page_audit`／`errors` | 所选任务的成功页及安全错误；选中run的task_id为空的认证错误也导出。 |
+| `run_summary`／`request_metrics` | 所选运行整体状态和请求计数，不能解释为仅时间过滤子集的请求量。旧库无计数表明确unavailable。 |
+| `field_coverage` | 每导出字段非NULL数、总行数和比例；空字符串仍为非NULL。 |
+| `time_quality` | 选中独立记录的声明时间／结构质量标记分布。 |
+| `manifest.json`／`export_manifest.json` | 同一清单两种兼容名称；快照、schema、过滤器、文件行数／列、SHA256、逐词映射、partial和覆盖／缺失值口径。不含登录秘密。 |
 
-`complete_reported` / `empty_reported` 仅表示返回分页与可用报告计数的当前判断，不是平台全量保证；`exhausted_unverified` 表示无报告计数可核验；`incomplete`、`partial`、`failed`、`paused_access` 不能解读为没有帖子。空白统计不能补为零。源表 `tasks.cursor` 属于服务端 opaque 分页状态，不应作研究字段解析。
+日期过滤基于帖子声明时间，不能只按查询窗口截断来源：查询窗口外但声明时间符合导出范围的记录仍保留全部所选来源。审计的任务区间维持原值，日覆盖按过滤边界裁剪；清单明确两者差异。
+
+CSV为UTF-8 BOM，标准csv writer保留换行、引号和Unicode。默认危险公式前缀及原有单引号添加一个单引号，可按规则还原；选择原始CSV时保持原文，适合程序读取。XLSX为openpyxl write-only流式，每个不可信文本单元格强制字符串，即使以`=`起头也不是公式；ISO时间／URI／DID保持字符串，互动NULL和0不混淆。每sheet最多1,048,576行（含表头），超限自动分sheet，各分卷均有表头并记清单。
+
+XLSX单元格超过32,767个UTF-16码元或含XML不可表示字符时，不静默截断：写入`完整值见 long_values.jsonl #编号`，原值无损保存在JSONL（含数据集、行、列定位）并纳入校验清单。正常CSV保留完整长正文。XLSX-only也生成此完整来源JSONL。
+
+`complete_reported`／`empty_reported`表示当前API报告判断，不能保证平台全量；`exhausted_unverified`表示报告缺失或各页计数变化，无法核验；`incomplete`／`partial`／`failed`／`paused_access`不能理解为无帖子。`partitioned`父任务已替换为子计划，不单独导致partial；尚未完成子窗口仍标partial。minute_bucket_utc是衍生分桶，不替代原始时间或保证物理时钟精度。
 
 ## 分页时间顺序诊断
 
