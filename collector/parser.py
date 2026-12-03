@@ -37,14 +37,16 @@ def uri_did(value):
 
 
 def normalize_post(view, study_start, study_end, timezone_name='America/New_York'):
-    record = view.get('record') or {}
-    author = view.get('author') or {}
-    uri = view.get('uri')
+    view = view if isinstance(view, dict) else {}
+    record = view.get('record') if isinstance(view.get('record'), dict) else {}
+    author = view.get('author') if isinstance(view.get('author'), dict) else {}
+    uri = view.get('uri') if isinstance(view.get('uri'), str) else None
     match = URI.fullmatch(uri or '')
     flags = []
     if not match:
         flags.append('invalid_uri')
-    if not DID.fullmatch(author.get('did') or ''):
+    author_did = author.get('did') if isinstance(author.get('did'), str) else None
+    if not DID.fullmatch(author_did or ''):
         flags.append('invalid_author')
     text = record.get('text')
     if not isinstance(text, str):
@@ -59,55 +61,92 @@ def normalize_post(view, study_start, study_end, timezone_name='America/New_York
     except (ValueError, TypeError):
         flags.append('missing_time' if created is None else 'invalid_time')
     tags, urls, mentions = [], [], []
-    for facet in record.get('facets') or []:
-        for feature in facet.get('features') or []:
-            kind = feature.get('$type', '')
-            if kind.endswith('#tag') and feature.get('tag'):
+    facets = record.get('facets') if isinstance(record.get('facets'), list) else []
+    for facet in facets:
+        if not isinstance(facet, dict):
+            continue
+        features = facet.get('features') if isinstance(facet.get('features'), list) else []
+        for feature in features:
+            if not isinstance(feature, dict):
+                continue
+            kind = feature.get('$type') if isinstance(feature.get('$type'), str) else ''
+            if kind.endswith('#tag') and isinstance(feature.get('tag'), str) and feature.get('tag'):
                 tags.append({'source': 'facet', 'tag': feature['tag']})
-            if kind.endswith('#link') and feature.get('uri'):
+            if kind.endswith('#link') and isinstance(feature.get('uri'), str) and feature.get('uri'):
                 urls.append(feature['uri'])
-            if kind.endswith('#mention') and feature.get('did'):
+            if kind.endswith('#mention') and isinstance(feature.get('did'), str) and feature.get('did'):
                 mentions.append(feature['did'])
-    tags += [{'source': 'record', 'tag': x} for x in record.get('tags') or []]
+    record_tags = record.get('tags') if isinstance(record.get('tags'), list) else []
+    tags += [{'source': 'record', 'tag': x} for x in record_tags if isinstance(x, str)]
     tags += [{'source': 'text', 'tag': x} for x in re.findall(r'(?<!\w)#([^\s#]+)', text or '')]
-    embed = record.get('embed') or {}
-    embed_type = embed.get('$type')
-    quote = embed.get('record') or {}
+    embed = record.get('embed') if isinstance(record.get('embed'), dict) else {}
+    quality_warnings = []
+    def optional_string(obj, key, field):
+        value = obj.get(key)
+        if value is not None and not isinstance(value, str):
+            quality_warnings.append('invalid_' + field)
+            return None
+        return value
+
+    created_raw = optional_string(record, 'createdAt', 'created_at_raw')
+    indexed_at = optional_string(view, 'indexedAt', 'indexed_at')
+    post_cid = optional_string(view, 'cid', 'post_cid')
+    author_handle = optional_string(author, 'handle', 'author_handle')
+    author_display_name = optional_string(author, 'displayName', 'author_display_name')
+    author_created_at = optional_string(author, 'createdAt', 'author_created_at')
+    embed_type = optional_string(embed, '$type', 'embed_type')
+    quote = embed.get('record') if isinstance(embed.get('record'), dict) else {}
     if embed_type == 'app.bsky.embed.recordWithMedia':
-        quote = quote.get('record') or {}
-    quote_uri = quote.get('uri')
-    external = (embed.get('external') or (embed.get('media') or {}).get('external') or {}).get('uri')
+        quote = quote.get('record') if isinstance(quote.get('record'), dict) else {}
+    quote_uri = quote.get('uri') if isinstance(quote.get('uri'), str) else None
+    external_object = embed.get('external') if isinstance(embed.get('external'), dict) else {}
+    media_object = embed.get('media') if isinstance(embed.get('media'), dict) else {}
+    media_external = media_object.get('external') if isinstance(media_object.get('external'), dict) else {}
+    external = (external_object or media_external).get('uri')
+    if not isinstance(external, str):
+        external = None
     if external:
         urls.append(external)
-    reply = record.get('reply') or {}
-    parent = (reply.get('parent') or {}).get('uri')
-    root = (reply.get('root') or {}).get('uri')
-    media=embed.get('media') or embed
-    alt_texts=[image.get('alt','') for image in media.get('images',[]) if isinstance(image,dict)]
+    reply = record.get('reply') if isinstance(record.get('reply'), dict) else {}
+    parent_object = reply.get('parent') if isinstance(reply.get('parent'), dict) else {}
+    root_object = reply.get('root') if isinstance(reply.get('root'), dict) else {}
+    parent = parent_object.get('uri') if isinstance(parent_object.get('uri'), str) else None
+    root = root_object.get('uri') if isinstance(root_object.get('uri'), str) else None
+    media=media_object or embed
+    images = media.get('images') if isinstance(media.get('images'), list) else []
+    alt_texts=[image.get('alt','') for image in images if isinstance(image,dict)]
     if media.get('alt') is not None:
         alt_texts.append(media['alt'])
-    result = dict(post_uri=uri, post_cid=view.get('cid'),
+    result = dict(post_uri=uri, post_cid=post_cid,
                   post_url=('https://bsky.app/profile/%s/post/%s' % match.groups()) if match else None,
-                  text=text, created_at_raw=created,
+                  text=text, created_at_raw=created_raw,
                   created_at_utc=precise_iso(stamp,created) if stamp else None,
                   created_at_local=precise_iso(stamp.astimezone(ZoneInfo(timezone_name)),created) if stamp else None,
                   minute_bucket_utc=stamp.replace(second=0, microsecond=0).isoformat().replace('+00:00', 'Z') if stamp else None,
-                  indexed_at=view.get('indexedAt'), time_quality=','.join(flags) or 'ok',
-                  author_did=author.get('did'), author_handle=author.get('handle'),
-                  author_display_name=author.get('displayName'), author_created_at=author.get('createdAt'),
-                  author_labels_json=json_value(author.get('labels') or []), langs_json=json_value(record.get('langs') or []),
+                  indexed_at=indexed_at, time_quality=','.join(flags) or 'ok',
+                  author_did=author_did, author_handle=author_handle,
+                  author_display_name=author_display_name, author_created_at=author_created_at,
+                  author_labels_json=json_value(author.get('labels') or []),
+                  langs_json=json_value([lang for lang in record.get('langs',[]) if isinstance(lang,str)] if isinstance(record.get('langs'),list) else []),
                   hashtags_json=json_value(tags), urls_json=json_value(list(dict.fromkeys(urls))),
                   mentions_json=json_value(list(dict.fromkeys(mentions))),
                   alt_texts_json=json_value(alt_texts),topic_review_status='unreviewed',
-                  reply_parent_cid=(reply.get('parent') or {}).get('cid'),reply_root_cid=(reply.get('root') or {}).get('cid'),
+                  reply_parent_cid=optional_string(parent_object, 'cid', 'reply_parent_cid'),
+                  reply_root_cid=optional_string(root_object, 'cid', 'reply_root_cid'),
                   is_reply=bool(reply), reply_parent_uri=parent, reply_root_uri=root, reply_parent_did=uri_did(parent),
                   is_quote=bool(quote_uri), quote_uri=quote_uri, quote_author_did=uri_did(quote_uri),
-                  has_media=bool(embed_type and ('images' in embed_type or 'video' in embed_type or 'recordWithMedia' in embed_type)),
+                  has_media=bool(isinstance(embed_type,str) and ('images' in embed_type or 'video' in embed_type or 'recordWithMedia' in embed_type)),
                   embed_type=embed_type, valid=int(not flags), text_valid=int(not flags and bool(text and text.strip())))
     try:
         result['indexed_delta_seconds'] = (parse_time(view.get('indexedAt'))-stamp).total_seconds() if stamp else None
     except (ValueError, TypeError):
         result['indexed_delta_seconds'] = None
+    result['quality_warnings']=quality_warnings
     for source, target in [('likeCount', 'like_count'), ('replyCount', 'reply_count'), ('repostCount', 'repost_count'), ('quoteCount', 'quote_count')]:
-        result[target] = view.get(source)
+        count=view.get(source)
+        if count is not None and (type(count) is not int or count<0):
+            result[target]=None
+            result['quality_warnings'].append('invalid_'+target)
+        else:
+            result[target]=count
     return result

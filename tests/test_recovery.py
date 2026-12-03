@@ -101,7 +101,7 @@ def test_scheduler_finishes_other_keywords_after_local_incomplete(store,reason):
             return {'posts':[],'hitsTotal':0}
     result=run_collection(store,API(),run)
     assert calls==['good']
-    assert result['state']=='coverage_requires_review'
+    assert result['state']=='finished_with_unresolved_windows'
     assert result['verified_fraction']==0.5
     assert store.task(first)['reason']==reason
 
@@ -116,7 +116,7 @@ def test_invalid_cursor_only_stops_its_window_but_auth_stops_all(store):
             return {'posts':[],'hitsTotal':0}
     result=run_collection(store,API(),run)
     assert calls==['bad','good','bad','good']
-    assert result['state']=='coverage_requires_review'
+    assert result['state']=='finished_with_unresolved_windows'
     run2=initialize_run(store,{'start_date':'2026-11-03','end_date':'2026-11-04','keywords':['auth','never']})
     calls.clear()
     class AuthAPI:
@@ -142,7 +142,8 @@ def test_approved_95_page_continues_original_cursor_without_replaying(store):
     assert store.conn.execute('SELECT COUNT(*) FROM posts').fetchone()[0]==96
     assert store.conn.execute('SELECT COUNT(*) FROM page_audit').fetchone()[0]==2
     assert store.conn.execute('SELECT anomaly FROM page_audit ORDER BY page_id LIMIT 1').fetchone()[0]=='nonmonotonic_declared_time'
-    assert result['state']=='coverage_requires_review'
+    assert result['state']=='completed_with_quality_warnings'
+    assert store.task(task)['execution_state']=='cursor_exhausted'
 
 
 def test_approved_no_cursor_finishes_locally(store):
@@ -178,7 +179,7 @@ def test_review_approval_cannot_hide_new_other_anomaly(store):
     assert not declared_time_review_approved(store,task,1)
     class NoAPI:
         def search(self,p):pytest.fail('altered anomaly cannot be overridden')
-    assert run_collection(store,NoAPI(),run)['state']=='coverage_requires_review'
+    assert run_collection(store,NoAPI(),run)['state']=='finished_with_unresolved_windows'
 
 
 def test_recovered_order_warning_multiple_keywords_csv_xlsx_roundtrip(store,tmp_path):
@@ -201,7 +202,7 @@ def test_recovered_order_warning_multiple_keywords_csv_xlsx_roundtrip(store,tmp_
                 return {'posts':[fresh],'hitsTotal':96}
             return {'posts':[fresh]+originals,'hitsTotal':96}
     result=run_collection(store,API(),run)
-    assert result['state']=='completed_reported'
+    assert result['state']=='completed_with_quality_warnings'
     assert len(calls)==2
     assert result['counts']['unique_posts']==96 and result['counts']['associations']==192
     assert result['time_warnings']['known_event_counts']['nonmonotonic_declared_time']==1

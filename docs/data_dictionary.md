@@ -1,6 +1,6 @@
 # 数据字典与导出口径
 
-此文档对应当前 SQLite schema 5 和 CSV／XLSX 实现，不表示任务书的完整 P0 已实现。数据库 `PRAGMA user_version=5`；运行时间用于审计，不能作为帖子发布时间。真实采集数据、凭据、会话和导出不应进入 Git。
+此文档对应当前 SQLite schema 6 和 CSV／XLSX 实现。数据库 `PRAGMA user_version=6`；运行时间用于审计，不能作为帖子发布时间。真实采集数据、凭据、会话和导出不应进入 Git。
 
 ## SQLite 表与关系
 
@@ -10,11 +10,11 @@
 | `config_versions` | `config_id`; `snapshot_json`, `hash` | 白名单配置快照和 SHA-256；相同快照复用版本；无账号密码、代理凭据和会话。 |
 | `runs` | `run_id`; `config_id`, `started_at`, `state`, `search_requests`, `reason` | 一次运行；搜索请求数不等于可观测 HTTP 总数。 |
 | `keywords` | `keyword_id`; `q` | 稳定关键词 ID 和原始查询。相同 ID 不可改成另一查询。 |
-| `tasks` | `task_id`; `run_id`, `keyword_id`, `q`, `since`, `until`, `lang`, `state`, `cursor`, `page_count`, `hits_first`, `hits_last`, `reason` | 一个运行内的关键词×UTC窗口×语言。保存服务端原始 opaque cursor；不从时间推算。父子关系和自然日由task_plans/daily_plans关联；原查询边界保留。 |
+| `tasks` | `task_id`; `run_id`, `keyword_id`, `q`, `since`, `until`, `lang`, `state`, `cursor`, `page_count`, `hits_first`, `hits_last`, `reason`, `execution_state`, `coverage_quality`, `review_priority`, `chain_generation` | 一个运行内的关键词×UTC窗口×语言。原始 opaque cursor 只留在本地数据库／私有备份；导出保留旧列名但脱敏。父子关系和自然日由task_plans/daily_plans关联；原查询边界保留。 |
 | `posts` | `post_uri`; `author_did`, `created_at_utc`, `valid`, `text_valid`, `data_json`, `observed_at` | 全库一 URI 一行；结构化全字段置于 `data_json`，常用字段单列索引。`observed_at` 为最新页入库时间。 |
 | `post_keyword` | `(post_uri, keyword_id)`; `first_run`, `last_run`, `hit_count` | 全库来源关联。`hit_count` 计首次出现于不同 task 的次数，同 task 重复页不递增；不是原始返回次数。 |
 | `post_hits` | `(post_uri, task_id)`; `run_id`, `page_id` | 每帖每任务保留首次来源页。不同窗口/运行有独立 task，因此可追溯；重复页仍在 `page_audit`，不会重复此关联。 |
-| `page_audit` | `page_id`; `run_id`, `task_id`, `page_number`, `input_cursor_hash`, `output_cursor_hash`, `fingerprint`, `returned_count`, `task_new`, `global_new`, `hits_total`, `http_status`, `elapsed_seconds`, `observed_at`, `anomaly` | 每个成功保存页的审计。cursor 只输出摘要；`task_new` 为任务内首次 URI 数，`global_new` 为全库首次 URI 数，跨词重复正常。 |
+| `page_audit` | `page_id`; `run_id`, `task_id`, `page_number`, `input_cursor_hash`, `output_cursor_hash`, `fingerprint`, `returned_count`, `task_new`, `global_new`, `hits_total`, `http_status`, `elapsed_seconds`, `observed_at`, `anomaly`, `attempt_id`, `chain_generation`, parse/quarantine counts | 每个成功保存页的审计。cursor 只保存摘要；`task_new` 为任务内首次 URI 数，`global_new` 为全库首次 URI 数，跨词重复正常。 |
 | `page_captures`（schema5） | `page_id`，外键指向page_audit；`raw_count`, `captured_at`, `warning_scan_version` | 该页是否确实保存了原始API顺序及扫描警告。raw_count含重复／缺URI；warning_scan_version=1表示已扫描，0表示仅存原始顺序但未扫描。旧页无行，含义未知。 |
 | `page_records`（schema5） | `(page_id,record_index)`；`post_uri`, `created_at_raw`, `indexed_at`, `record_json` | 每页0基API返回顺序，一返回位置一行；重复URI及缺URI也保留。原始声明／索引时间不被查询边界或新观测替代。 |
 | `page_warnings`（schema5） | `warning_id`；`page_id`, `kind`, `count`, `created_at`, `details_json`，UNIQUE(page_id,kind) | 按页及警告类型聚合事件数与观测时间；details定位原始记录下标、逆序对和跨页来源。警告不作为分页阻断原因。 |
@@ -34,16 +34,21 @@ schema 3新增：
 | `daily_plans` | run_id×keyword_id×local_date | 每词自然日计划、UTC边界和根任务。 |
 | `task_plans` | task_id | 父任务、自然日、深度、探测来源、规则版本及初始粒度。 |
 | `run_control` | run_id | 冻结配置、累计活跃秒数和检查点。配置不含账号秘密。 |
-| `request_metrics` | run_id | 探测、分页、逻辑调用、HTTP、登录、刷新及失败计数。 |
+| `request_metrics` | run_id | 探测、分页、逻辑调用、HTTP、登录、刷新、解析、隔离、提交、重试和等待计数。新增指标自schema6埋点起可核验；历史NULL表示未知，不补成0。 |
 | `post_run_quality` | post_uri×run_id | 该URI在该研究运行中的结构／文本有效性，避免较晚不同研究区间覆盖旧运行的纳入口径。 |
 | `run_events` | event_id | 运行事件及安全详细信息。 |
 | `error_details`（schema4） | error_id，外键指向errors | 白名单安全诊断JSON，包括实际阶段、官方安全error code、HTTP、请求类别和可执行说明；errors导出以diagnostic_json附带。 |
+| `request_attempts`（schema6） | `attempt_id`; run/task/page/代次/次数、`cursor_hash`、结果、HTTP与安全错误分类 | 一次已登记的搜索请求尝试及可选提交页映射。只保存游标SHA-256，不含原始游标、正文、认证头或异常原文。 |
+| `access_waits`（schema6） | `wait_id`; run/task/attempt、reason、deadline、status、outcome | 429或有可信期限的临时服务器等待审计；记录自动授权与次数，不保存秘密。 |
+| `quarantine_records`（schema6） | `quarantine_id`; page、页内记录序号、reason、field_path、record_sha256 | 异常记录的脱敏定位和摘要；异常正文片段不写入此表或默认导出。 |
 
-旧v1／v2／v3／v4由Store迁移到当前v5前创建数据库备份、事务建表、回填能核验的运行质量并校验外键及数据库完整性。schema4给旧错误回填legacy_unknown安全诊断，不推造历史官方错误码；原errors表不改列。导出以只读方式直接兼容旧库，不触发迁移；没有post_run_quality的旧库明确在清单标记`legacy_latest_post_quality`。
+旧v1至v5由Store迁移到当前schema6前创建数据库备份、事务建表、回填能核验的运行质量并校验外键及数据库完整性。schema4给旧错误回填legacy_unknown安全诊断，不推造历史官方错误码；原errors表不改列。导出以只读方式直接兼容旧库，不触发迁移；没有post_run_quality的旧库明确在清单标记`legacy_latest_post_quality`。
 
 schema5仅新增原始页顺序与警告表，不改写旧`page_audit.anomaly`，不从已去重`posts`或`post_hits`补造旧页的原始记录顺序或警告次数。旧页即使有`returned_count`，也不代表已知其中每个返回位置或当时的警告数。旧库中没有page_captures行的页，或warning_scan_version=0的页，不能被统计为“已扫描且0警告”。
 
-`page_records.record_json`保存公开PostView字段及公开record／author／embed，递归移除账号相关viewer状态；它不是包含认证头的HTTP响应字节副本。正常声明／索引时间字符串逐字保留；若时间字段是非字符串，标量列为NULL，原值仍可由record_json核对。原始记录顺序与去重主表分开，同一URI后续更新不会改变已保存页中的记录。新API页即使为空也有raw_count=0的捕获标记，与旧页未知不同。本轮新增表在SQLite中审计，不改变既有CSV／XLSX列或文件格式。
+schema6保留schema5的页顺序和警告语义；新增请求尝试、等待、隔离记录及窗口质量字段，不从旧页推造缺失统计。旧库以只读方式导出时，新审计文件会标记`unavailable_legacy_schema`，manifest中的历史未知计数为NULL。
+
+`page_records.record_json`保存公开PostView字段及公开record／author／embed，递归移除账号相关viewer状态；它不是包含认证头的HTTP响应字节副本。正常声明／索引时间字符串逐字保留；若时间字段是非字符串，标量列为NULL，原值仍可由record_json核对。原始记录顺序与去重主表分开，同一URI后续更新不会改变已保存页中的记录。新API页即使为空也有raw_count=0的捕获标记，与旧页未知不同。
 
 ## 帖子字段（`posts.data_json` 与 CSV）
 
@@ -116,7 +121,12 @@ schema5仅新增原始页顺序与警告表，不改写旧`page_audit.anomaly`�
 | `by_keyword/*` | 每个关键词分别CSV／XLSX，一URI一行，加query_keyword。文件名安全化、稳定ID哈希防冲突，清单列映射。跨词相加须再按URI去重。空词集合仍有表头。 |
 | `post_keywords` | 每URI×keyword_id一行，含q、first_run、last_run和任务source_count。 |
 | `post_hits` | 保留所选帖子具体任务／页／运行来源。 |
-| `slice_coverage` | 相交或对所选声明时间记录有贡献的原始查询任务，保持实际查询边界，并关联父子层级。 |
+| `slice_coverage` | 相交或对所选声明时间记录有贡献的原始查询任务，保持实际查询边界，并关联父子层级。旧`cursor`列保留但非空值写为`[REDACTED]`；另提供`cursor_present`和`cursor_hash`。 |
+| `window_quality` | 每个所选任务的严格质量分类；页序、代次、HTTP状态、游标hash链、报告稳定性、实际来源数和隔离数参与分类，不以`complete_reported`状态单独证明耗尽。 |
+| `recovery_audit` | 已批准的旧窗/原运行恢复事件及安全证据摘要、旧/新状态和页序；不导出事件JSON原文或原始cursor。 |
+| `request_attempts` | 所选任务的搜索尝试、结果、诊断白名单字段和提交页映射；只含`cursor_hash`。 |
+| `access_waits` | 所选运行/任务的429及临时等待开始、截止、结束、恢复结果和次数。 |
+| `quarantine_summary` | 按任务、页面和隔离分类汇总数量、字段路径及解析计数；不含原始响应片段、正文或认证数据。 |
 | `daily_coverage` | 自然日按所选日期范围裁剪，记录计划秒数、已报告核验秒数、是否连续及coverage_unknown／reported_verified；父窗口不重复计入叶覆盖。无日计划明确unknown。研究阶段仅对精确默认研究日期/时区模板附标签。 |
 | `keyword_summary` | 按词独立帖子／作者／来源数、跨词重合、任务分页返回数、执行顺序相关global_new净新增、已报告完成窗口。页面统计保留整个相交来源任务，不把它当严格日期内样本量。 |
 | `daily_counts`／`daily_keyword_counts` | 实际所选帖子按研究本地日期及各词独立URI分组。跨词总量重新去重，不简单求和；未返回或未覆盖日期不补零。 |
@@ -124,9 +134,15 @@ schema5仅新增原始页顺序与警告表，不改写旧`page_audit.anomaly`�
 | `run_summary`／`request_metrics` | 所选运行整体状态和请求计数，不能解释为仅时间过滤子集的请求量。旧库无计数表明确unavailable。 |
 | `field_coverage` | 每导出字段非NULL数、总行数和比例；空字符串仍为非NULL。 |
 | `time_quality` | 选中独立记录的声明时间／结构质量标记分布。 |
-| `manifest.json`／`export_manifest.json` | 同一清单两种兼容名称；快照、schema、过滤器、文件行数／列、SHA256、逐词映射、partial和覆盖／缺失值口径。不含登录秘密。 |
+| `manifest.json`／`export_manifest.json` | 同一清单两种兼容名称；快照、数据库及导出schema、过滤器、文件行数／列、SHA256、逐词映射、partial和覆盖／缺失值口径；说明cursor脱敏、v6审计文件及历史未知计数。不含登录秘密。 |
 
 日期过滤基于帖子声明时间，不能只按查询窗口截断来源：查询窗口外但声明时间符合导出范围的记录仍保留全部所选来源。审计的任务区间维持原值，日覆盖按过滤边界裁剪；清单明确两者差异。
+
+游标属于可继续请求的本地运行状态。任何导出文件均不写出原始游标：`slice_coverage.cursor`为兼容保留列，非空值输出`[REDACTED]`；`cursor_present`表示是否存在非空游标，`cursor_hash`为UTF-8字节的SHA-256。页审计、尝试和恢复审计只输出hash或presence。导出创建新目录，不覆写或删除先前的导出副本；分享前应检查先前版本。
+
+`window_quality.csv`按每个任务的保存页元数据调用同一严格分类器；实际数来自`post_hits`中的任务内独立URI计数，隔离数来自隔离审计。它不读取或扫描帖子正文。报告数缺失/变化、页链不连续、游标不一致、异常页和隔离记录会保持未核验/需复核状态。`cursor_exhausted`表示保存证据支持cursor耗尽，不表示平台全量或主题相关性完成。
+
+`request_metrics.csv`保留数据库原列；manifest的`request_counters`给出可映射的来源字段、统计范围、语义和起始schema。`http_calls`是NetworkGate观测请求发送数，含认证/刷新及传输重试；`failed_calls`是收到HTTP错误状态的响应，不含无响应传输失败。没有独立可信来源的`transport_failures`固定为NULL，不从errors总数推算。schema6之前无法重建的解析、隔离、提交、重试和等待指标在manifest以NULL表示；已有历史计数不重置。NULL表示未知或未埋点，不能当作0。请求计数为所选来源运行的整次运行累计，不按关键词或日期过滤拆分。
 
 CSV为UTF-8 BOM，标准csv writer保留换行、引号和Unicode。默认危险公式前缀及原有单引号添加一个单引号，可按规则还原；选择原始CSV时保持原文，适合程序读取。XLSX为openpyxl write-only流式，每个不可信文本单元格强制字符串，即使以`=`起头也不是公式；ISO时间／URI／DID保持字符串，互动NULL和0不混淆。每sheet最多1,048,576行（含表头），超限自动分sheet，各分卷均有表头并记清单。
 

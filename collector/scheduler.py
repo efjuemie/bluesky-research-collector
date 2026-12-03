@@ -5,14 +5,22 @@ import time
 from .parser import parse_time
 from .planner import normalize_config, preview_plan, split_window, positive, research_phase
 from .storage import now
-from .worker import collect_task
+from .worker import DEFAULT_RUN_POLICY, collect_task, normalize_run_policy
 
 VERIFIED = {'complete_reported', 'empty_reported'}
 LOCAL_FAILURES = {'invalid_cursor','invalid_parameters_400','malformed_response','malformed_posts',
-                  'malformed_hits_total','malformed_post'}
-NORMAL_DENSITY_REASONS = {None,'probe_ready','reported_count_discrepancy','interrupted',
+                  'malformed_hits_total','malformed_post','sdk_validation_error','response_decode_error',
+                  'search_attempt_limit_requires_review','timeout','network','temporary_server','server_retry_wait'}
+STRUCTURE_FAILURES = {'malformed_response','malformed_posts','malformed_hits_total','malformed_post',
+                      'sdk_validation_error','response_decode_error'}
+NORMAL_DENSITY_REASONS = {None,'probe_ready','interrupted',
                          'max_search_requests','max_runtime_minutes','max_unique_posts',
                          'saturation_pending','resumed_after_access_review','resumed_declared_time_review'}
+DEFAULT_POLICY = DEFAULT_RUN_POLICY
+
+
+def _canonical_wait_reason(reason):
+    return 'temporary_server' if reason in ('temporary_server', 'server_retry_wait') else reason
 
 
 def initialize_run(store, config):
@@ -20,6 +28,7 @@ def initialize_run(store, config):
     with store.transaction():
         run_id = store.create_run(dict(plan['config'], study_start=plan['study_start'], study_end=plan['study_end']))
         store.seed_plan(run_id, plan)
+        store.conn.execute('UPDATE run_control SET policy_json=? WHERE run_id=?',(json.dumps(DEFAULT_POLICY,sort_keys=True),run_id))
         store.conn.execute("UPDATE runs SET state='pending' WHERE run_id=?", (run_id,))
     return run_id
 
@@ -55,6 +64,25 @@ def _leaves(conn, run_id):
         ORDER BY d.root_task_id,t.since,t.task_id''', (run_id,))]
 
 
+def _covered_seconds(tasks, predicate, start, end):
+    low, high = parse_time(start), parse_time(end)
+    intervals = []
+    for task in tasks:
+        if not predicate(task):
+            continue
+        first, last = max(low, parse_time(task['since'])), min(high, parse_time(task['until']))
+        if first < last:
+            intervals.append((first, last))
+    intervals.sort()
+    merged = []
+    for first, last in intervals:
+        if merged and first <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return sum((last-first).total_seconds() for first, last in merged)
+
+
 def snapshot(store_or_connection, run_id):
     conn = getattr(store_or_connection, 'conn', store_or_connection)
     run = conn.execute('SELECT * FROM runs WHERE run_id=?', (run_id,)).fetchone()
@@ -66,7 +94,9 @@ def snapshot(store_or_connection, run_id):
     def verified_task(task):
         hits = task['hits_first']
         ceiling = config.get('validated_max_hits') or config.get('candidate_max_hits', 9999)
-        return task['state'] in VERIFIED and (hits is None or hits <= ceiling and hits < config.get('reported_saturation_threshold',10000))
+        return task['coverage_quality'] in ('report_matched','empty_reported') and (hits is None or hits <= ceiling and hits < config.get('reported_saturation_threshold',10000))
+    def exhausted_task(task):
+        return task['execution_state'] == 'cursor_exhausted'
     leaves = _leaves(conn, run_id)
     days, total, verified = [], 0, 0
     states = {}
@@ -79,12 +109,16 @@ def snapshot(store_or_connection, run_id):
         tasks = grouped.get((day['keyword_id'], day['local_date']), [])
         duration = (parse_time(day['until']) - parse_time(day['since'])).total_seconds()
         contiguous = bool(tasks) and tasks[0]['since'] == day['since'] and tasks[-1]['until'] == day['until'] and all(a['until'] == b['since'] for a,b in zip(tasks,tasks[1:]))
-        seconds = sum((parse_time(t['until']) - parse_time(t['since'])).total_seconds() for t in tasks if verified_task(t))
+        execution_seconds = _covered_seconds(tasks, exhausted_task, day['since'], day['until'])
+        seconds = _covered_seconds(tasks, verified_task, day['since'], day['until'])
         status = 'reported_verified' if contiguous and seconds == duration else 'coverage_unknown'
-        days.append(dict(day, total_seconds=duration, verified_seconds=seconds, plan_contiguous=contiguous,
+        days.append(dict(day, total_seconds=duration, execution_seconds=execution_seconds,
+                         execution_fraction=execution_seconds/duration if duration else 0,
+                         verified_seconds=seconds, plan_contiguous=contiguous,
                          status=status, research_phase=research_phase(config,day['local_date']) if config else None))
         total += duration
         verified += seconds
+    execution = sum(day['execution_seconds'] for day in days)
     counts = dict(conn.execute('''SELECT COUNT(*) unique_posts,COALESCE(SUM(q.valid),0) valid_posts,
         COALESCE(SUM(q.text_valid),0) text_valid_posts,COUNT(DISTINCT p.author_did) authors
         FROM posts p JOIN post_run_quality q USING(post_uri) WHERE q.run_id=?''', (run_id,)).fetchone())
@@ -93,7 +127,14 @@ def snapshot(store_or_connection, run_id):
     counts['project_unique_posts'] = conn.execute('SELECT COUNT(*) FROM posts').fetchone()[0]
     counts['duplicate_fraction'] = (counts['returned']-counts['unique_posts'])/counts['returned'] if counts['returned'] else None
     metrics = conn.execute('SELECT * FROM request_metrics WHERE run_id=?', (run_id,)).fetchone()
-    current = next((t for t in leaves if t['state'] in ('running','partial','paused_budget','paused_manual')), None)
+    current = next((dict(t) for t in leaves if t['state'] in ('running','partial','paused_budget','paused_manual','window_deferred')), None)
+    if current is not None:
+        from .storage import cursor_hash
+        cursor=current.pop('cursor',None)
+        current['cursor_present']=cursor is not None
+        current['cursor_hash']=cursor_hash(cursor)
+    active_wait=conn.execute('''SELECT wait_id,reason,deadline_utc,attempt_number,status
+        FROM access_waits WHERE run_id=? AND status='waiting' ORDER BY wait_id DESC LIMIT 1''',(run_id,)).fetchone()
     diagnostic = conn.execute('SELECT d.diagnostic_json FROM error_details d JOIN errors e USING(error_id) WHERE e.run_id=? ORDER BY error_id DESC LIMIT 1',(run_id,)).fetchone()
     page_total = conn.execute('SELECT COUNT(*) FROM page_audit WHERE run_id=?',(run_id,)).fetchone()[0]
     warnings = {'evidence':'legacy_unknown' if page_total else 'not_observed','known_pages':0,
@@ -107,20 +148,32 @@ def snapshot(store_or_connection, run_id):
                         evidence='complete_scan' if scanned == page_total and page_total else 'partial_scan' if scanned else warnings['evidence'])
     return {'run_id': run_id, 'state': run['state'], 'reason': run['reason'], 'started_at': run['started_at'],
             'counts': counts, 'metrics': dict(metrics) if metrics else {}, 'active_seconds': control['active_seconds'] if control else 0,
-            'daily_coverage': days, 'total_seconds': total, 'verified_seconds': verified,
-            'verified_fraction': verified/total if total else 0, 'task_states': states, 'current_task': current,
-            'coverage_definition': '叶窗口API报告核验时长；不是平台全量召回率',
+            'daily_coverage': days, 'total_seconds': total, 'execution_seconds': execution,
+            'execution_fraction': execution/total if total else 0,
+            'verified_seconds': verified, 'strict_verified_seconds': verified,
+            'verified_fraction': verified/total if total else 0,
+            'strict_verified_fraction': verified/total if total else 0,
+            'task_states': states, 'current_task': current,
+            'current_wait': dict(active_wait) if active_wait else None,
+            'run_policy': normalize_run_policy(control['policy_json']) if control else dict(DEFAULT_POLICY),
+            'coverage_definition': '执行进度按叶窗口游标耗尽时长；严格核验按API报告匹配时长；均不是平台全量召回率',
             'diagnostic': json.loads(diagnostic[0]) if diagnostic and run['state'] in ('failed','paused_access') else None,
             'time_warnings': warnings,
             'validated_max_hits': json.loads(control['config_json']).get('validated_max_hits') if control else None}
 
 
-def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambda state:None, clock=time.monotonic):
+def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambda state:None,
+                   clock=time.monotonic, sleep=time.sleep, wall=time.time):
     control = store.conn.execute('SELECT * FROM run_control WHERE run_id=?', (run_id,)).fetchone()
     if not control:
         raise ValueError('该运行无正式计划；不能把预实验静默转换为正式项目')
     config = normalize_config(json.loads(control['config_json']))
     plan = preview_plan(config)
+    initial_run=store.conn.execute('SELECT state FROM runs WHERE run_id=?',(run_id,)).fetchone()
+    initial_state=initial_run[0] if initial_run else None
+    policy=normalize_run_policy(control['policy_json'])
+    from .recovery import approved_run_recovery
+    recovery_task_id=approved_run_recovery(store,run_id)
     started, base_active = clock(), control['active_seconds']
     prior_counters = dict(http=0,login=0,refresh=0,failed=0)
     last_emitted = [None]
@@ -128,10 +181,14 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
     def dense(task):
         hits = task['hits_first']
         return hits is not None and (hits > (config['validated_max_hits'] or config['candidate_max_hits']) or hits >= config['reported_saturation_threshold'])
+    def strict_verified(task):
+        return task['coverage_quality'] in ('report_matched','empty_reported') and not dense(task)
     def needs_work(task):
-        if task['state'] == 'failed' and task['reason'] in LOCAL_FAILURES:
+        if task['state'] == 'window_deferred' or task['state'] == 'failed' and task['reason'] in LOCAL_FAILURES:
             return False
         if task['state'] in ('incomplete','exhausted_unverified'):
+            if task.get('execution_state')=='cursor_exhausted' or task['reason']=='reported_count_discrepancy':
+                return False
             return dense(task) and task['reason'] in NORMAL_DENSITY_REASONS
         return task['state'] not in VERIFIED or dense(task)
     def budget_reason(include_search=True):
@@ -159,31 +216,134 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
         if force or last_emitted[0] is None or clock()-last_emitted[0] >= 2:
             on_update(snapshot(store, run_id))
             last_emitted[0] = clock()
+    def event(kind, task_id, reason=None, category=None):
+        details={'task_id':task_id}
+        if reason is not None:
+            details['reason']=reason
+        if category is not None:
+            details['category']=category
+        if kind=='window_processed':
+            previous=store.conn.execute('SELECT kind,details_json FROM run_events WHERE run_id=? ORDER BY event_id DESC LIMIT 1',(run_id,)).fetchone()
+            if previous and previous['kind']=='window_processed':
+                try:
+                    if json.loads(previous['details_json'] or '{}').get('task_id')==task_id:
+                        return
+                except (TypeError,ValueError):
+                    pass
+        with store.conn:
+            store.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                               (run_id,kind,now(),json.dumps(details,sort_keys=True)))
+    def failure_streaks():
+        local=structure=0
+        structure_open=True
+        for row in store.conn.execute('SELECT kind,details_json FROM run_events WHERE run_id=? ORDER BY event_id DESC',(run_id,)):
+            if row['kind']=='window_processed':
+                break
+            if row['kind']!='window_deferred':
+                continue
+            local+=1
+            details=json.loads(row['details_json'] or '{}')
+            if structure_open and details.get('category')=='structure':
+                structure+=1
+            else:
+                structure_open=False
+        return local,structure
+    def defer_local(task_id, reason):
+        category='structure' if reason in STRUCTURE_FAILURES else 'local'
+        store.set_state(task_id,'window_deferred',reason)
+        event('window_deferred',task_id,reason,category)
+        local,structure=failure_streaks()
+        if structure>=policy['structure_failure_streak_limit']:
+            return 'consecutive_structure_failures'
+        if local>=policy['unresolved_window_streak_limit']:
+            return 'consecutive_local_window_failures'
+        return None
     def finish(state, reason=None):
         with store.conn:
             store.conn.execute('UPDATE runs SET state=?,reason=? WHERE run_id=?', (state,reason,run_id))
         checkpoint(force=True)
         return snapshot(store, run_id)
+    def cancel_waits():
+        for row in store.conn.execute("SELECT wait_id FROM access_waits WHERE run_id=? AND status='waiting'",(run_id,)).fetchall():
+            store.finish_access_wait(row['wait_id'],'cancelled','paused_manual')
+    def wait_for_temporary(wait, authorized, user_paused=False):
+        if not wait or not guard or not hasattr(guard,'recover_temporary_wait') or not authorized:
+            return 'paused_access'
+        wait_started=clock()
+        while True:
+            if user_paused or should_stop():
+                if wait['status']=='waiting':
+                    store.finish_access_wait(wait['wait_id'],'cancelled','paused_manual')
+                elapsed=max(0,int(clock()-wait_started))
+                with store.conn:
+                    store.conn.execute('UPDATE request_metrics SET waiting_seconds=COALESCE(waiting_seconds,0)+? WHERE run_id=?',(elapsed,run_id))
+                return 'paused_budget' if budget_reason() else 'paused_manual'
+            recovered=guard.recover_temporary_wait(
+                store,wait['wait_id'],authorized=True,user_paused=False,
+                max_attempts=policy['max_temporary_wait_attempts'],
+                global_hourly_limit=policy['global_hourly_wait_limit'])
+            if recovered:
+                if wait['task_id'] is not None:
+                    store.set_state(wait['task_id'],'partial','resumed_after_temporary_wait')
+                elapsed=max(0,int(clock()-wait_started))
+                with store.conn:
+                    store.conn.execute('UPDATE request_metrics SET waiting_seconds=COALESCE(waiting_seconds,0)+? WHERE run_id=?',(elapsed,run_id))
+                return 'recovered'
+            saved=store.conn.execute('SELECT status,deadline_utc,reason FROM access_waits WHERE wait_id=?',(wait['wait_id'],)).fetchone()
+            status=guard.status() if hasattr(guard,'status') else guard.state
+            if (saved is None or saved['status']!='waiting' or
+                    _canonical_wait_reason(status.get('reason'))!=_canonical_wait_reason(saved['reason']) or
+                    status.get('until')!=saved['deadline_utc']):
+                elapsed=max(0,int(clock()-wait_started))
+                with store.conn:
+                    store.conn.execute('UPDATE request_metrics SET waiting_seconds=COALESCE(waiting_seconds,0)+? WHERE run_id=?',(elapsed,run_id))
+                return 'paused_access'
+            checkpoint()
+            sleep(0.1)
     with store.conn:
         store.conn.execute("UPDATE runs SET state='running',reason=NULL WHERE run_id=?", (run_id,))
     try:
         while True:
             leaves = _leaves(store.conn, run_id)
-            if leaves and all(t['state'] in VERIFIED and not dense(t) for t in leaves):
+            partition_candidate=lambda task: task['state'] in VERIFIED and dense(task) and task['reason'] in NORMAL_DENSITY_REASONS
+            if leaves and all(t['execution_state']=='cursor_exhausted' for t in leaves) and not any(partition_candidate(t) for t in leaves):
                 # A completed last page may consume the final authorized request.
-                return finish('completed_reported', 'API报告匹配；平台全量与主题相关性仍待独立核验')
+                strict=all(strict_verified(t) for t in leaves)
+                has_warnings=bool(store.conn.execute('''SELECT 1 FROM page_warnings w JOIN page_audit a USING(page_id)
+                    WHERE a.run_id=? LIMIT 1''',(run_id,)).fetchone())
+                quarantined=bool(store.conn.execute('SELECT 1 FROM quarantine_records q JOIN page_audit a USING(page_id) WHERE a.run_id=? LIMIT 1',(run_id,)).fetchone())
+                if strict and not has_warnings and not quarantined:
+                    return finish('completed_reported','API报告匹配；平台全量与主题相关性仍待独立核验')
+                return finish('completed_with_quality_warnings','窗口游标已耗尽；报告差异或质量警告需复核')
             if stopped():
                 reason = budget_reason()
+                if should_stop():
+                    cancel_waits()
                 return finish('paused_budget' if reason else 'paused_manual', reason or 'user_requested')
             if guard:
                 status = guard.status() if hasattr(guard, 'status') else guard.state
                 if status.get('reason'):
-                    # No partitioning or network operation may bypass persisted access state.
-                    if status['reason'] != 'server_retry_wait' or not status.get('until') or time.time() < status['until']:
+                    temporary=status['reason'] in ('rate_limited_429','server_retry_wait','temporary_server')
+                    wait=store.conn.execute("SELECT * FROM access_waits WHERE run_id=? AND status='waiting' ORDER BY wait_id DESC LIMIT 1",(run_id,)).fetchone() if temporary else None
+                    if wait:
+                        authorized=(policy.get('automatic_temporary_wait_recovery') is True and wait['automatic_authorized']==1)
+                        waited=wait_for_temporary(wait,authorized,
+                            user_paused=initial_state=='paused_manual' or should_stop())
+                        if waited=='recovered':
+                            pass
+                        elif waited in ('paused_manual','paused_budget'):
+                            return finish(waited,'user_requested' if waited=='paused_manual' else budget_reason())
+                        else:
+                            return finish('paused_access',status['reason'])
+                    else:
                         return finish('paused_access', status['reason'])
-            task = next((t for t in leaves if needs_work(t)), None)
+            task = next((t for t in leaves if t['task_id']==recovery_task_id and needs_work(t)),None)
             if task is None:
-                return finish('coverage_requires_review', '已处理其余正常计划；异常/未知窗口保留，需逐窗人工复核')
+                task = next((t for t in leaves if needs_work(t)), None)
+            if task is None:
+                if leaves and all(t['execution_state']=='cursor_exhausted' for t in leaves):
+                    return finish('completed_with_quality_warnings','窗口游标已耗尽；报告差异或质量警告需复核')
+                return finish('finished_with_unresolved_windows','其余计划已处理；未完成窗口保留待复核')
             if task['state'] == 'failed':
                 return finish('failed', task['reason'])
             if task['state'] == 'paused_access':
@@ -195,18 +355,36 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                 children = split_window(task['since'], task['until'], task['initial_minutes'])
                 if len(children) > 1:
                     store.partition_task(task['task_id'], children)
+                    event('window_processed',task['task_id'],'partitioned')
                     checkpoint()
                     continue
             if task['page_count'] == 0:
                 collect_task(store, api, task['task_id'], plan['study_start'], plan['study_end'],
                              timezone=config['timezone'], page_size=config['page_size'], should_stop=stopped,
-                             max_pages=1, on_page=checkpoint, gate_should_stop=gate_stopped)
+                             max_pages=1, on_page=checkpoint, gate_should_stop=gate_stopped,policy=policy)
                 task = dict(store.task(task['task_id']), **{k: task[k] for k in ('depth','local_date','parent_task_id','initial_minutes')})
             if task['state'] in ('failed','paused_access'):
                 if task['state'] == 'failed' and task['reason'] in LOCAL_FAILURES:
+                    circuit=defer_local(task['task_id'],task['reason'])
                     checkpoint()
+                    if circuit:
+                        return finish('finished_with_unresolved_windows',circuit)
                     continue
+                if task['state']=='paused_access' and task['reason'] in ('rate_limited_429','server_retry_wait','temporary_server'):
+                    wait=store.conn.execute("SELECT * FROM access_waits WHERE run_id=? AND status='waiting' ORDER BY wait_id DESC LIMIT 1",(run_id,)).fetchone()
+                    authorized=policy['automatic_temporary_wait_recovery'] is True and wait is not None and wait['automatic_authorized']==1
+                    waited=wait_for_temporary(wait,authorized,user_paused=should_stop())
+                    if waited=='recovered':
+                        continue
+                    if waited in ('paused_manual','paused_budget'):
+                        return finish(waited,'user_requested' if waited=='paused_manual' else budget_reason())
+                    return finish('paused_access',task['reason'])
+                if should_stop() and task['state']=='paused_access':
+                    cancel_waits()
+                    return finish('paused_manual','user_requested')
                 return finish(task['state'], task['reason'])
+            if task['state'] in VERIFIED or task['execution_state']=='cursor_exhausted':
+                event('window_processed',task['task_id'],task.get('reason') or task.get('coverage_quality'))
             limit = config['validated_max_hits'] or config['candidate_max_hits']
             density = task['hits_first'] is not None and (task['hits_first'] > limit or task['hits_first'] >= config['reported_saturation_threshold'])
             normal_density = task['reason'] in NORMAL_DENSITY_REASONS
@@ -218,9 +396,11 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                 finer = next((m for m in config['slice_hierarchy_minutes'] if m < duration), None)
                 if finer is not None and config['mode'] != 'fixed' and not (config['mode']=='daily_uniform' and task['depth'] > 0):
                     store.partition_task(task['task_id'], split_window(task['since'], task['until'], finer))
+                    event('window_processed',task['task_id'],'density_partitioned')
                     checkpoint()
                     continue
                 store.set_state(task['task_id'], 'incomplete', 'saturation_or_density_requires_review')
+                event('window_processed',task['task_id'],'density_requires_review')
                 checkpoint()
                 continue
             if task['state'] in ('incomplete','exhausted_unverified'):
@@ -229,15 +409,35 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
             if task['state'] not in VERIFIED:
                 result = collect_task(store, api, task['task_id'], plan['study_start'], plan['study_end'],
                                       timezone=config['timezone'], page_size=config['page_size'],
-                                      should_stop=stopped, on_page=checkpoint, gate_should_stop=gate_stopped)
+                                      should_stop=stopped, on_page=checkpoint, gate_should_stop=gate_stopped,policy=policy)
                 if result['state'] in ('failed','paused_access'):
+                    if result['state']=='paused_access' and result['reason'] in ('rate_limited_429','server_retry_wait','temporary_server'):
+                        wait=store.conn.execute("SELECT * FROM access_waits WHERE run_id=? AND status='waiting' ORDER BY wait_id DESC LIMIT 1",(run_id,)).fetchone()
+                        authorized=policy['automatic_temporary_wait_recovery'] is True and wait is not None and wait['automatic_authorized']==1
+                        waited=wait_for_temporary(wait,authorized,user_paused=should_stop())
+                        if waited=='recovered':
+                            continue
+                        if waited in ('paused_manual','paused_budget'):
+                            return finish(waited,'user_requested' if waited=='paused_manual' else budget_reason())
+                        return finish('paused_access',result['reason'])
                     if result['state'] == 'failed' and result['reason'] in LOCAL_FAILURES:
+                        circuit=defer_local(task['task_id'],result['reason'])
                         checkpoint()
+                        if circuit:
+                            return finish('finished_with_unresolved_windows',circuit)
                         continue
+                    if should_stop() and result['state']=='paused_access':
+                        cancel_waits()
+                        return finish('paused_manual','user_requested')
                     return finish(result['state'], result['reason'])
                 if result['state'] in ('incomplete','exhausted_unverified'):
+                    latest=store.task(task['task_id'])
+                    if latest['execution_state']=='cursor_exhausted':
+                        event('window_processed',task['task_id'],latest['reason'] or latest['coverage_quality'])
                     checkpoint()
                     continue
+                if result['state'] in VERIFIED:
+                    event('window_processed',task['task_id'],result.get('reason'))
                 if stopped() and result['state'] not in VERIFIED:
                     reason = budget_reason()
                     store.set_state(task['task_id'], 'paused_budget' if reason else 'paused_manual', reason)

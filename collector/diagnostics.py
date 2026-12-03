@@ -1,5 +1,7 @@
 """Safe diagnostics contain categories, never exception text or server messages."""
 import json
+import re
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 ACTIONS = {
@@ -20,6 +22,12 @@ ACTIONS = {
     'timeout': '网络超时；按有限重试及预算处理',
     'network': '检查正常网络连接',
     'server_retry_wait': '临时服务器等待尚未结束；保留进度，截止前不发送请求',
+    'sdk_validation_error': 'SDK响应模型校验失败；仅检查脱敏字段路径并保留原分页断点',
+    'response_decode_error': 'HTTP响应JSON无法解码；保留原分页断点并按有限策略复核',
+    'malformed_response': '响应封套结构无效；不推进游标',
+    'malformed_posts': '响应posts字段不是数组；不推进游标',
+    'malformed_hits_total': '响应hitsTotal计数无效；不推进游标',
+    'temporary_server': '临时服务器错误；只在受控等待及有限重试策略内恢复',
     'malformed_or_unknown_response': 'SDK或响应结构异常；保留断点并检查版本',
 }
 OFFICIAL_CODES = {'AuthenticationRequired','InvalidToken','ExpiredToken','InvalidPassword',
@@ -28,9 +36,67 @@ OFFICIAL_CODES = {'AuthenticationRequired','InvalidToken','ExpiredToken','Invali
                   'RateLimitExceeded','InvalidLogin'}
 
 
-def safe_diagnostic(kind, stage='local', status=None, code=None, request=None, until=None):
+SAFE_FIELD_PATHS = {'posts','cursor','hitsTotal','uri','cid','record','author','createdAt',
+                    'indexedAt','text','posts.uri','posts.record','posts.record.createdAt',
+                    'posts.indexedAt','posts.author'}
+
+
+def _package_version(name):
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
+def _safe_field_path(location):
+    if not isinstance(location, (list, tuple)):
+        return None
+    parts = []
+    for item in location:
+        if isinstance(item, int) and not isinstance(item, bool):
+            continue
+        if isinstance(item, str) and item.isidentifier():
+            parts.append(item)
+        else:
+            return None
+    while parts:
+        candidate = '.'.join(parts)
+        if candidate in SAFE_FIELD_PATHS:
+            return candidate
+        parts.pop()
+    return None
+
+
+def exception_details(exc):
+    """Extract only stable metadata; never return exception text or input/ctx."""
+    try:
+        errors = exc.errors(include_input=False)
+    except TypeError:
+        try:
+            errors = exc.errors()
+        except Exception:
+            errors = []
+    except Exception:
+        errors = []
+    first = errors[0] if errors and isinstance(errors[0], dict) else {}
+    error_type = first.get('type')
+    if not isinstance(error_type, str) or not re.fullmatch(r'[A-Za-z0-9_]{1,80}', error_type):
+        error_type = None
+    class_name = type(exc).__name__
+    if not re.fullmatch(r'[A-Za-z0-9_]{1,80}', class_name):
+        class_name = 'Exception'
+    return dict(exception_class=class_name, sdk_version=_package_version('atproto'),
+                pydantic_version=_package_version('pydantic'),
+                field_path=_safe_field_path(first.get('loc')),
+                error_type=error_type)
+
+
+def safe_diagnostic(kind, stage='local', status=None, code=None, request=None, until=None,
+                    exception_class=None, sdk_version=None, pydantic_version=None,
+                    field_path=None, error_type=None, content_type_class=None,
+                    response_bytes=None, http_attempt_count=None, disposition=None):
     result = dict(stage=stage, safe_error_kind=kind, http_status=status,
-                  official_error_code=code if code in OFFICIAL_CODES else None,
+                  official_error_code=code if isinstance(code, str) and code in OFFICIAL_CODES else None,
                   request_category=None, request_host=None, request_path=None,
                   retry_allowed=kind in ('network','dns','timeout','temporary_server'),
                   local_action=ACTIONS.get(kind,'保留现场，检查本地配置与脱敏报告'))
@@ -38,6 +104,21 @@ def safe_diagnostic(kind, stage='local', status=None, code=None, request=None, u
         result.update(request)
     if until is not None:
         result['wait_until_epoch'] = until
+    if isinstance(exception_class, str) and re.fullmatch(r'[A-Za-z0-9_]{1,80}', exception_class):
+        result['exception_class'] = exception_class
+    for key, value in (('sdk_version', sdk_version), ('pydantic_version', pydantic_version)):
+        if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9.+_-]{1,40}', value):
+            result[key] = value
+    result['field_path'] = field_path if field_path in SAFE_FIELD_PATHS else None
+    if isinstance(error_type, str) and re.fullmatch(r'[A-Za-z0-9_]{1,80}', error_type):
+        result['error_type'] = error_type
+    if content_type_class in ('json','text','html','other','missing','unknown'):
+        result['content_type_class'] = content_type_class
+    for key, value in (('response_bytes', response_bytes), ('http_attempt_count', http_attempt_count)):
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            result[key] = value
+    if disposition in ('fallback_recovered', 'manual_review', 'recovery_pending'):
+        result['disposition'] = disposition
     return result
 
 

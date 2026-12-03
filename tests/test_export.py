@@ -170,12 +170,14 @@ def test_partitioned_parent_complete_children_not_partial(db,tmp_path):
     parent=store.add_task(run,'parent','parent',START,END)
     child=store.add_task(run,'child','child',START,END)
     store.set_state(parent,'partitioned')
+    store.record_page(child,[record(5)],None,1,'child')
     store.set_state(child,'complete_reported')
     complete=export_project(store.path,tmp_path/'complete',run_id=run)
     assert complete['partial'] is False
     store.set_state(child,'pending')
     incomplete=export_project(store.path,tmp_path/'incomplete',run_id=run)
-    assert incomplete['partial'] is True
+    # A lagging task state does not invalidate a complete, matching page chain.
+    assert incomplete['partial'] is False
 
 
 def test_run_level_auth_error_without_task_is_exported(db,tmp_path):
@@ -239,8 +241,9 @@ def test_daily_coverage_clips_elapsed_dst_day(tmp_path):
     from collector.scheduler import initialize_run
     with Store(tmp_path/'day.sqlite') as store:
         run=initialize_run(store,{'start_date':'2026-11-01','end_date':'2026-11-01','timezone':'America/New_York','keywords':['fixture']})
-        with store.conn:
-            store.conn.execute("UPDATE tasks SET state='empty_reported',hits_first=0,hits_last=0 WHERE run_id=?",(run,))
+        task=store.conn.execute('SELECT root_task_id FROM daily_plans WHERE run_id=?',(run,)).fetchone()[0]
+        store.record_page(task,[],None,0,'empty-page',raw_posts=[],warnings=[])
+        store.set_state(task,'empty_reported')
         out=tmp_path/'day'
         export_project(store.path,out,run_id=run,start='2026-11-01T05:00:00Z',end='2026-11-02T05:00:00Z')
         coverage=csv_rows(out/'daily_coverage.csv')

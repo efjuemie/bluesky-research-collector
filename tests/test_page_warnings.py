@@ -116,7 +116,7 @@ def test_v4_migration_preserves_old_anomaly_without_fabricating_order(tmp_path):
             store.conn.execute('DROP TABLE '+table)
         store.conn.execute('PRAGMA user_version=4');store.conn.commit()
     with Store(path) as store:
-        assert store.conn.execute('PRAGMA user_version').fetchone()[0]==5
+        assert store.conn.execute('PRAGMA user_version').fetchone()[0]==6
         for table in ('page_warnings','page_records','page_captures'):
             assert store.conn.execute('SELECT COUNT(*) FROM '+table).fetchone()[0]==0
         assert store.conn.execute('SELECT anomaly FROM page_audit').fetchone()[0]=='nonmonotonic_declared_time'

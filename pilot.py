@@ -158,7 +158,7 @@ def resume_access(private, ask):
             audit.append({'event': 'user_confirmed_resume', 'at_utc': iso(datetime.now(timezone.utc)),
                           'prior_pause': gate.state})
             atomic_json(audit_path, audit)
-            gate.resume_access()
+            gate.resume_access(confirmed_after_restart=True)
             print('已解除全局暂停；没有发起请求。后续采集仍须单独授权。')
             return 0
     except (RuntimeError, PermissionError, AccessPaused) as exc:

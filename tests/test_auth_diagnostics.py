@@ -147,16 +147,23 @@ def test_bad_wait_header_is_never_infinite(value):
 
 def test_long_temporary_server_wait_survives_restart(tmp_path):
     clock=[1000]
+    monotonic=[1000]
     path=tmp_path/'private'/'access.local.json'
-    gate=NetworkGate(path,0.001,wall=lambda:clock[0])
+    gate=NetworkGate(path,0.001,clock=lambda:monotonic[0],wall=lambda:clock[0])
     gate.after(httpx.Response(503,headers={'Retry-After':'86400'}))
-    assert gate.status()=={'reason':'server_retry_wait','until':87400}
-    restored=NetworkGate(path,0.001,wall=lambda:clock[0])
+    assert gate.status()=={'reason':'server_retry_wait','until':87401}
+    restored=NetworkGate(path,0.001,clock=lambda:monotonic[0],wall=lambda:clock[0])
     request=httpx.Request('GET','https://bsky.social/xrpc/app.bsky.feed.searchPosts')
     with pytest.raises(CollectorError,match='server_retry_wait'):
         restored.before(request)
     assert restored.counters['http']==0
     clock[0]=87401
+    with pytest.raises(CollectorError,match='server_retry_wait'):
+        restored.before(request)
+    with pytest.raises(CollectorError,match='server_wait_not_finished'):
+        restored.resume_access()
+    monotonic[0]=restored._monotonic_wait_deadline
+    restored.resume_access()
     restored.before(request)
     assert restored.counters['http']==1
 

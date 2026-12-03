@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 
-from .storage import cursor_hash, now
+from .storage import cursor_hash, now, public_post
 from .parser import parse_time
 from .planner import normalize_config, preview_plan, split_window
 
@@ -12,6 +12,7 @@ BLOCKING_ERRORS = {'authentication_401','access_denied_403','rate_limited_429','
                    'invalid_cursor','invalid_parameters_400','unsafe_authentication_target',
                    'malformed_or_unknown_response'}
 EVENT = 'legacy_declared_time_review_approved'
+RUN_RECOVERY_EVENT = 'same_run_recovery_preflight_approved'
 
 
 def _plan_blockers(conn, task):
@@ -75,10 +76,10 @@ def _plan_blockers(conn, task):
         return ['invalid_frozen_plan_evidence']
 
 
-def _evidence(conn, task):
-    pages = [dict(row) for row in conn.execute('SELECT page_id,page_number,input_cursor_hash,output_cursor_hash,fingerprint,returned_count,task_new,hits_total,anomaly FROM page_audit WHERE task_id=? ORDER BY page_id',(task['task_id'],))]
+def _evidence(conn, task, pages_override=None, cursor_hash_override=None):
+    pages = pages_override if pages_override is not None else [dict(row) for row in conn.execute('SELECT page_id,page_number,input_cursor_hash,output_cursor_hash,fingerprint,returned_count,task_new,hits_total,anomaly FROM page_audit WHERE task_id=? ORDER BY page_id',(task['task_id'],))]
     frozen = {key: task[key] for key in ('task_id','run_id','keyword_id','q','since','until','lang','page_count','hits_first','hits_last')}
-    frozen['cursor_hash'] = cursor_hash(task['cursor'])
+    frozen['cursor_hash'] = cursor_hash_override if cursor_hash_override is not None else cursor_hash(task['cursor'])
     frozen['pages'] = pages
     frozen['observed_page_fingerprints'] = [_observed_fingerprint(conn,page) for page in pages]
     control = conn.execute('SELECT config_json FROM run_control WHERE run_id=?',(task['run_id'],)).fetchone()
@@ -206,10 +207,353 @@ def declared_time_review_approved(store_or_connection, task_id, page_id):
         return False
     if _plan_blockers(conn,dict(task)):
         return False
-    evidence,pages = _evidence(conn,dict(task))
-    digest = hashlib.sha256(json.dumps(evidence,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     for row in conn.execute('SELECT details_json FROM run_events WHERE run_id=? AND kind=? ORDER BY event_id DESC',(task['run_id'],EVENT)):
         detail = json.loads(row[0])
-        if detail.get('task_id') == task_id:
-            return detail.get('last_page_id') == page_id and detail.get('evidence_digest') == digest
+        if detail.get('task_id') != task_id or not isinstance(detail.get('last_page_id'),int):
+            continue
+        pages=[dict(page) for page in conn.execute('''SELECT page_id,page_number,input_cursor_hash,output_cursor_hash,
+            fingerprint,returned_count,task_new,hits_total,anomaly FROM page_audit
+            WHERE task_id=? AND page_id<=? ORDER BY page_id''',(task_id,detail['last_page_id']))]
+        approved_ids={page['page_id'] for page in pages if page['anomaly'] in DECLARED_ORDER}
+        if page_id not in approved_ids or len(pages)!=detail.get('page_count') or not pages:
+            continue
+        historical=dict(task)
+        historical['page_count']=len(pages)
+        historical['hits_first']=pages[0]['hits_total']
+        historical['hits_last']=pages[-1]['hits_total']
+        evidence,_=_evidence(conn,historical,pages_override=pages,
+                             cursor_hash_override=pages[-1]['output_cursor_hash'])
+        digest=hashlib.sha256(json.dumps(evidence,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        if digest==detail.get('evidence_digest'):
+            return True
     return False
+
+
+def _run_frozen_plan_blockers(conn, run_id):
+    original=conn.execute('SELECT c.snapshot_json FROM runs r JOIN config_versions c USING(config_id) WHERE r.run_id=?',(run_id,)).fetchone()
+    current=conn.execute('SELECT config_json FROM run_control WHERE run_id=?',(run_id,)).fetchone()
+    if not original or not current:
+        return ['missing_frozen_research_plan']
+    try:
+        frozen=normalize_config(json.loads(original[0]))
+        saved=normalize_config(json.loads(current[0]))
+        for config in (frozen,saved):
+            for key in ('max_search_requests','max_unique_posts','max_runtime_minutes'):
+                config.pop(key,None)
+        if frozen!=saved:
+            return ['frozen_research_plan_mismatch']
+        preview=preview_plan(frozen)
+        expected_roots={(root['keyword_id'],root['local_date']):root for root in preview['roots']}
+        days={(row['keyword_id'],row['local_date']):dict(row) for row in conn.execute('SELECT * FROM daily_plans WHERE run_id=?',(run_id,))}
+        if set(days)!=set(expected_roots):
+            return ['frozen_daily_plan_set_mismatch']
+        roots=set()
+        for key,expected in expected_roots.items():
+            day=days[key]
+            if (day['since'],day['until'])!=(expected['since'],expected['until']):
+                return ['frozen_natural_day_mismatch']
+            root=conn.execute('SELECT * FROM tasks WHERE task_id=? AND run_id=?',(day['root_task_id'],run_id)).fetchone()
+            metadata=conn.execute('SELECT * FROM task_plans WHERE task_id=?',(day['root_task_id'],)).fetchone()
+            if not root or not metadata:
+                return ['missing_frozen_root_task']
+            if (root['keyword_id'],root['q'],root['since'],root['until'],root['lang'])!=(expected['keyword_id'],expected['q'],expected['since'],expected['until'],None):
+                return ['frozen_root_window_mismatch']
+            if (metadata['parent_task_id'],metadata['local_date'],metadata['depth'],metadata['initial_minutes'])!=(None,expected['local_date'],0,expected['initial_minutes']):
+                return ['frozen_root_metadata_mismatch']
+            roots.add(root['task_id'])
+        tasks={row['task_id']:dict(row) for row in conn.execute('SELECT * FROM tasks WHERE run_id=?',(run_id,))}
+        metadata={row['task_id']:dict(row) for row in conn.execute('SELECT p.* FROM task_plans p JOIN tasks t USING(task_id) WHERE t.run_id=?',(run_id,))}
+        if set(tasks)!=set(metadata):
+            return ['task_plan_identity_set_mismatch']
+        children_by_parent={}
+        for child_id,plan in metadata.items():
+            if plan['parent_task_id'] is not None:
+                children_by_parent.setdefault(plan['parent_task_id'],[]).append(tasks[child_id])
+        for task_id,task in tasks.items():
+            plan=metadata[task_id]
+            if task['lang'] is not None:
+                return ['frozen_language_mismatch']
+            if plan['local_date'] not in {date for keyword,date in expected_roots}:
+                return ['task_local_date_mismatch']
+            if plan['parent_task_id'] is None:
+                if task_id not in roots or plan['depth']!=0:
+                    return ['unexpected_frozen_root_task']
+                continue
+            parent=tasks.get(plan['parent_task_id'])
+            parent_plan=metadata.get(plan['parent_task_id'])
+            if not parent or not parent_plan:
+                return ['task_parent_missing']
+            if (task['keyword_id'],task['q'],task['lang'],plan['local_date'])!=(parent['keyword_id'],parent['q'],parent['lang'],parent_plan['local_date']):
+                return ['task_parent_identity_mismatch']
+            if parent['state']!='partitioned' or plan['depth']!=parent_plan['depth']+1 or plan['initial_minutes'] is not None:
+                return ['task_parent_metadata_mismatch']
+        for task_id,task in tasks.items():
+            children=children_by_parent.get(task_id,[])
+            if not children:
+                if task['state']=='partitioned':
+                    return ['partitioned_parent_missing_children']
+                continue
+            if task['state']!='partitioned':
+                return ['task_parent_not_partitioned']
+            task_plan=metadata[task_id]
+            if task_plan['probe_source']!=int(task['page_count']>0):
+                return ['task_probe_source_mismatch']
+            grain=task_plan['initial_minutes']
+            if not grain:
+                duration=(parse_time(task['until'])-parse_time(task['since'])).total_seconds()/60
+                grain=next((minutes for minutes in frozen['slice_hierarchy_minutes'] if minutes<duration),None)
+                if frozen['mode']=='fixed' or frozen['mode']=='daily_uniform' and task_plan['depth']>0:
+                    grain=None
+            actual=sorted(((child['since'],child['until']) for child in children),key=lambda item:item[0])
+            if not grain or actual!=split_window(task['since'],task['until'],grain):
+                return ['frozen_child_partition_mismatch']
+        return []
+    except (ValueError,TypeError,KeyError):
+        return ['invalid_frozen_plan_evidence']
+
+
+def _page_source_blockers(conn, run_id):
+    """Verify every saved page against its captured source and post-hit rows."""
+    blockers=[]
+    quarantined_indexes={(row['page_id'],row['record_index']) for row in conn.execute('''SELECT q.page_id,q.record_index FROM quarantine_records q
+        JOIN page_audit a USING(page_id) WHERE a.run_id=?''',(run_id,))}
+    for task_row in conn.execute('SELECT t.*,k.q stored_keyword_q FROM tasks t LEFT JOIN keywords k USING(keyword_id) WHERE t.run_id=? ORDER BY t.task_id',(run_id,)):
+        task=dict(task_row)
+        all_pages=[dict(row) for row in conn.execute('SELECT * FROM page_audit WHERE task_id=? ORDER BY chain_generation,page_number',(task['task_id'],))]
+        groups={}
+        for page in all_pages:
+            groups.setdefault(page['chain_generation'] or 0,[]).append(page)
+        current=groups.get(task.get('chain_generation',0),[])
+        if len(current)!=task['page_count']:
+            blockers.append('task_page_count_mismatch')
+        for generation,pages in groups.items():
+            if [page['page_number'] for page in pages]!=list(range(1,len(pages)+1)):
+                blockers.append('page_sequence_mismatch')
+                continue
+            if pages and pages[0]['input_cursor_hash'] is not None:
+                blockers.append('page_cursor_chain_mismatch')
+            for previous,page in zip(pages,pages[1:]):
+                if previous['output_cursor_hash'] is None or page['input_cursor_hash']!=previous['output_cursor_hash']:
+                    blockers.append('page_cursor_chain_mismatch')
+                    break
+            outputs=[page['output_cursor_hash'] for page in pages if page['output_cursor_hash'] is not None]
+            if len(outputs)!=len(set(outputs)):
+                blockers.append('repeated_page_cursor')
+            if pages and generation==task.get('chain_generation',0):
+                if cursor_hash(task['cursor'])!=pages[-1]['output_cursor_hash']:
+                    blockers.append('task_cursor_does_not_match_page_chain')
+        seen=set()
+        for page in all_pages:
+            capture=conn.execute('SELECT raw_count FROM page_captures WHERE page_id=?',(page['page_id'],)).fetchone()
+            if not capture or capture[0]!=page['returned_count']:
+                blockers.append('page_source_count_mismatch')
+                continue
+            records=conn.execute('SELECT record_index,post_uri,created_at_raw,indexed_at,record_json FROM page_records WHERE page_id=? ORDER BY record_index',(page['page_id'],)).fetchall()
+            if [row['record_index'] for row in records]!=list(range(capture[0])):
+                blockers.append('page_source_sequence_mismatch')
+                continue
+            parts=[]
+            page_uris=[]
+            for record in records:
+                try:
+                    raw=json.loads(record['record_json'])
+                except (TypeError,ValueError):
+                    blockers.append('page_source_record_invalid')
+                    parts=[]
+                    break
+                source_uri=raw.get('uri') if isinstance(raw,dict) and isinstance(raw.get('uri'),str) else None
+                uri=source_uri if source_uri else None
+                record_value=raw.get('record') if isinstance(raw,dict) and isinstance(raw.get('record'),dict) else {}
+                expected_created=record_value.get('createdAt') if isinstance(record_value.get('createdAt'),str) else None
+                expected_indexed=raw.get('indexedAt') if isinstance(raw,dict) and isinstance(raw.get('indexedAt'),str) else None
+                if (record['post_uri'],record['created_at_raw'],record['indexed_at'])!=(source_uri,expected_created,expected_indexed):
+                    blockers.append('page_source_columns_mismatch')
+                parts.append(uri or 'missing:'+json.dumps(public_post(raw),ensure_ascii=False,separators=(',',':')))
+                quarantined=(page['page_id'],record['record_index']) in quarantined_indexes
+                if uri and not quarantined:
+                    page_uris.append(uri)
+            if len(parts)!=capture[0]:
+                continue
+            fingerprint=hashlib.sha256('\n'.join(parts).encode()).hexdigest()
+            if fingerprint!=page['fingerprint']:
+                blockers.append('page_fingerprint_does_not_match_source')
+            fresh=set(page_uris)-seen
+            if len(fresh)!=page['task_new']:
+                blockers.append('page_task_new_count_mismatch')
+            hit_rows=conn.execute('SELECT post_uri,task_id,run_id,page_id FROM post_hits WHERE page_id=?',(page['page_id'],)).fetchall()
+            actual={row['post_uri'] for row in hit_rows}
+            if any((row['task_id'],row['run_id'],row['page_id'])!=(page['task_id'],page['run_id'],page['page_id']) for row in hit_rows):
+                blockers.append('page_hit_identity_mismatch')
+            if fresh!=actual:
+                blockers.append('page_hit_rows_do_not_match_source')
+            seen.update(page_uris)
+            if page['raw_count'] is not None and page['parsed_count'] is not None and page['quarantined_count'] is not None:
+                if page['raw_count']!=capture[0] or page['raw_count']!=page['parsed_count']+page['quarantined_count']:
+                    blockers.append('page_parse_quarantine_counts_mismatch')
+            if page['attempt_id']:
+                attempt=conn.execute('SELECT committed_page_id,outcome,task_id,run_id,page_number,chain_generation FROM request_attempts WHERE attempt_id=?',(page['attempt_id'],)).fetchone()
+                if not attempt or attempt['committed_page_id']!=page['page_id'] or attempt['outcome']!='committed' or (attempt['task_id'],attempt['run_id'],attempt['page_number'],attempt['chain_generation'])!=(page['task_id'],page['run_id'],page['page_number'],page['chain_generation']):
+                    blockers.append('page_attempt_link_mismatch')
+        hit_count=conn.execute('SELECT COUNT(*) FROM post_hits WHERE task_id=?',(task['task_id'],)).fetchone()[0]
+        if sum(page['task_new'] or 0 for page in all_pages)!=hit_count:
+            blockers.append('task_hit_count_mismatch')
+        if task['stored_keyword_q']!=task['q']:
+            blockers.append('task_keyword_row_mismatch')
+    identities=conn.execute('''SELECT h.task_id,h.run_id,h.page_id,p.task_id page_task,p.run_id page_run,t.run_id task_run
+        FROM post_hits h LEFT JOIN page_audit p USING(page_id) LEFT JOIN tasks t USING(task_id)
+        WHERE h.run_id=? OR t.run_id=? OR p.run_id=?''',(run_id,run_id,run_id)).fetchall()
+    if any(row['page_id'] is None or row['task_id']!=row['page_task'] or row['run_id']!=row['page_run'] or row['run_id']!=row['task_run'] for row in identities):
+        blockers.append('post_hit_run_task_page_identity_mismatch')
+    missing_keyword=conn.execute('''SELECT 1 FROM post_hits h JOIN tasks t USING(task_id)
+        LEFT JOIN post_keyword p ON p.post_uri=h.post_uri AND p.keyword_id=t.keyword_id
+        WHERE h.run_id=? AND (p.post_uri IS NULL OR p.first_run>h.run_id OR p.last_run<h.run_id) LIMIT 1''',(run_id,)).fetchone()
+    if missing_keyword:
+        blockers.append('post_keyword_source_mismatch')
+    return sorted(set(blockers))
+
+
+def _run_recovery_evidence_digest(conn, run_id):
+    digest=hashlib.sha256()
+    config=conn.execute('SELECT c.hash,r.config_id,rc.config_json FROM runs r LEFT JOIN config_versions c USING(config_id) LEFT JOIN run_control rc USING(run_id) WHERE r.run_id=?',(run_id,)).fetchone()
+    digest.update(json.dumps(tuple(config) if config else None,sort_keys=True,default=str).encode())
+    for task in conn.execute('SELECT task_id,keyword_id,q,since,until,lang,page_count,cursor,hits_first,hits_last,chain_generation FROM tasks WHERE run_id=? ORDER BY task_id',(run_id,)):
+        values=list(task)
+        values[7]=cursor_hash(values[7])
+        digest.update(json.dumps(values,ensure_ascii=False,separators=(',',':')).encode())
+    for page in conn.execute('SELECT page_id,task_id,page_number,chain_generation,input_cursor_hash,output_cursor_hash,fingerprint,returned_count,task_new,global_new,hits_total,anomaly,attempt_id,raw_count,parsed_count,quarantined_count FROM page_audit WHERE run_id=? ORDER BY page_id',(run_id,)):
+        digest.update(json.dumps(tuple(page),ensure_ascii=False,separators=(',',':'),default=str).encode())
+        source=hashlib.sha256()
+        for record in conn.execute('SELECT record_index,record_json FROM page_records WHERE page_id=? ORDER BY record_index',(page['page_id'],)):
+            source.update(str(record['record_index']).encode())
+            source.update(b'\0')
+            source.update(record['record_json'].encode())
+            source.update(b'\n')
+        digest.update(source.digest())
+    for error in conn.execute('SELECT error_id,task_id,kind,created_at FROM errors WHERE run_id=? ORDER BY error_id',(run_id,)):
+        row=dict(error)
+        detail=conn.execute('SELECT diagnostic_json FROM error_details WHERE error_id=?',(error['error_id'],)).fetchone()
+        try:
+            diagnostic=json.loads(detail[0]) if detail else {}
+        except (TypeError,ValueError):
+            diagnostic={}
+        row['diagnostic']={key:diagnostic.get(key) for key in ('stage','safe_error_kind','http_status','request_category','request_path','exception_class','field_path','error_type','response_bytes','content_type_class','http_attempt_count')}
+        digest.update(json.dumps(row,sort_keys=True,separators=(',',':'),default=str).encode())
+    return digest.hexdigest()
+
+
+def inspect_run_recovery(store_or_connection, run_id, access_status=None):
+    """Local-only preflight for retrying a task stopped by a search HTTP 200 error."""
+    conn=getattr(store_or_connection,'conn',store_or_connection)
+    run_row=conn.execute('SELECT * FROM runs WHERE run_id=?',(run_id,)).fetchone()
+    if not run_row:
+        raise ValueError('未知运行ID')
+    run=dict(run_row)
+    blockers=[]
+    integrity=conn.execute('PRAGMA integrity_check').fetchone()[0]
+    if integrity!='ok':
+        blockers.append('sqlite_integrity_failure')
+    if conn.execute('PRAGMA foreign_key_check').fetchone():
+        blockers.append('sqlite_foreign_key_failure')
+    blockers.extend(_run_frozen_plan_blockers(conn,run_id))
+    blockers.extend(_page_source_blockers(conn,run_id))
+    if access_status is None:
+        blockers.append('global_access_status_not_checked')
+    elif access_status.get('reason'):
+        blockers.append('global_access_pause_active')
+    candidates=[]
+    for task_row in conn.execute("SELECT * FROM tasks WHERE run_id=? AND state='failed' AND reason='malformed_or_unknown_response' ORDER BY task_id",(run_id,)):
+        task=dict(task_row)
+        errors=conn.execute("SELECT e.kind,d.diagnostic_json FROM errors e LEFT JOIN error_details d USING(error_id) WHERE e.run_id=? AND e.task_id=? ORDER BY e.error_id",(run_id,task['task_id'])).fetchall()
+        eligible_error=False
+        for error in errors:
+            try:
+                diagnostic=json.loads(error['diagnostic_json']) if error['diagnostic_json'] else {}
+            except (TypeError,ValueError):
+                diagnostic={}
+            if (error['kind']=='malformed_or_unknown_response' and diagnostic.get('stage')=='search' and
+                    diagnostic.get('http_status')==200 and diagnostic.get('request_category')=='search' and
+                    diagnostic.get('request_path')=='/xrpc/app.bsky.feed.searchPosts'):
+                eligible_error=True
+            else:
+                blockers.append('task_has_other_error_evidence')
+        if not errors or not eligible_error:
+            blockers.append('search_http_200_error_not_verified')
+        plan_blockers=_plan_blockers(conn,task)
+        blockers.extend(plan_blockers)
+        pages=[dict(row) for row in conn.execute('SELECT page_number,input_cursor_hash,output_cursor_hash,anomaly FROM page_audit WHERE task_id=? AND chain_generation=? ORDER BY page_number',(task['task_id'],task['chain_generation']))]
+        if len(pages)!=task['page_count'] or [p['page_number'] for p in pages]!=list(range(1,len(pages)+1)):
+            blockers.append('task_page_count_or_sequence_mismatch')
+        if pages and (pages[0]['input_cursor_hash'] is not None or any(a['output_cursor_hash'] is None or b['input_cursor_hash']!=a['output_cursor_hash'] for a,b in zip(pages,pages[1:]))):
+            blockers.append('task_cursor_chain_mismatch')
+        if pages and cursor_hash(task['cursor'])!=pages[-1]['output_cursor_hash']:
+            blockers.append('task_saved_cursor_mismatch')
+        if not pages:
+            blockers.append('task_has_no_resumable_pages')
+        elif task['cursor'] is None and pages[-1]['output_cursor_hash'] is not None:
+            blockers.append('task_saved_cursor_missing')
+        if any(page['anomaly'] for page in pages):
+            blockers.append('task_page_has_blocking_anomaly')
+        candidates.append({'task_id':task['task_id'],'page_count':task['page_count'],
+                           'next_page_number':task['page_count']+1,'cursor_present':task['cursor'] is not None,
+                           'cursor_hash':cursor_hash(task['cursor']),'state':task['state'],'reason':task['reason'],
+                           'expected_action':'continue_saved_cursor' if task['cursor'] is not None else 'finish_from_committed_pages_locally'})
+    errors=conn.execute('SELECT task_id,kind FROM errors WHERE run_id=?',(run_id,)).fetchall()
+    if any(error['task_id'] is None for error in errors):
+        blockers.append('run_level_error_present')
+    if len(candidates)!=1:
+        blockers.append('expected_one_recoverable_task')
+    requests=conn.execute('SELECT search_requests FROM runs WHERE run_id=?',(run_id,)).fetchone()[0]
+    metrics=conn.execute('SELECT logical_search_calls FROM request_metrics WHERE run_id=?',(run_id,)).fetchone()
+    saved_pages=conn.execute('SELECT COUNT(*) FROM page_audit WHERE run_id=?',(run_id,)).fetchone()[0]
+    if requests<saved_pages or metrics is None or metrics[0]!=requests:
+        blockers.append('run_search_count_mismatch')
+    if run['state']!='failed' or run['reason']!='malformed_or_unknown_response':
+        blockers.append('run_failure_not_local_search_response')
+    digest=_run_recovery_evidence_digest(conn,run_id)
+    return {'run_id':run_id,'eligible':not blockers,'blockers':sorted(set(blockers)),
+            'target':candidates[0] if len(candidates)==1 else None,'page_count':conn.execute('SELECT COUNT(*) FROM page_audit WHERE run_id=?',(run_id,)).fetchone()[0],
+            'task_count':conn.execute('SELECT COUNT(*) FROM tasks WHERE run_id=?',(run_id,)).fetchone()[0],
+            'evidence_digest':digest,'mode':'local_only_no_login_no_network'}
+
+
+def approved_run_recovery(store_or_connection, run_id):
+    """Return an approved task only while its persisted local evidence is unchanged."""
+    conn=getattr(store_or_connection,'conn',store_or_connection)
+    event=conn.execute('SELECT details_json FROM run_events WHERE run_id=? AND kind=? ORDER BY event_id DESC LIMIT 1',(run_id,RUN_RECOVERY_EVENT)).fetchone()
+    if not event:
+        return None
+    try:
+        approved=json.loads(event[0])
+    except (TypeError,ValueError):
+        return None
+    if approved.get('evidence_digest')!=_run_recovery_evidence_digest(conn,run_id):
+        return None
+    target=approved.get('target')
+    if not isinstance(target,dict) or not isinstance(target.get('task_id'),int):
+        return None
+    task=conn.execute('SELECT state,reason,page_count,cursor FROM tasks WHERE task_id=? AND run_id=?',(target['task_id'],run_id)).fetchone()
+    if not task or task['state']!='partial' or task['reason']!='resumed_after_recovery_preflight':
+        return None
+    if task['page_count']!=target.get('page_count') or cursor_hash(task['cursor'])!=target.get('cursor_hash'):
+        return None
+    if _run_frozen_plan_blockers(conn,run_id) or _page_source_blockers(conn,run_id):
+        return None
+    return target['task_id']
+
+
+def prepare_run_recovery(store, run_id, confirmed=False, access_status=None):
+    """Persist explicit authorization only after the same-run local evidence passes."""
+    if confirmed is not True:
+        raise ValueError('继续原运行需要明确确认')
+    with store.transaction():
+        result=inspect_run_recovery(store,run_id,access_status)
+        if not result['eligible']:
+            raise ValueError('原运行恢复预检不通过：'+','.join(result['blockers']))
+        details=json.dumps(result,ensure_ascii=False,sort_keys=True)
+        store.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                           (run_id,RUN_RECOVERY_EVENT,now(),details))
+        task_id=result['target']['task_id']
+        store.conn.execute("UPDATE tasks SET state='partial',reason='resumed_after_recovery_preflight' WHERE task_id=?",(task_id,))
+        store.conn.execute("UPDATE runs SET state='paused_manual',reason='recovery_preflight_approved' WHERE run_id=?",(run_id,))
+        store._refresh_task_quality(task_id)
+    return dict(result,approved=True)

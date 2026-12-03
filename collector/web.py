@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -166,7 +166,7 @@ def create_app(root=None, api_factory=None):
         result['confirmation'] = hashlib.sha256(json.dumps(result['config'], sort_keys=True).encode()).hexdigest()
         return jsonify(result)
 
-    def background(identity, run_id, config, net):
+    def background(identity, run_id, config, net, confirmed_continue=False):
         from .api import BlueskyAPI, NetworkGate, CollectorError, AccessPaused
         from .storage import Store
         from .scheduler import run_collection
@@ -176,7 +176,8 @@ def create_app(root=None, api_factory=None):
             with Store(directory(identity) / 'research.sqlite3') as store:
                 collecting = False
                 auth_started = time.monotonic()
-                control = store.conn.execute('SELECT active_seconds FROM run_control WHERE run_id=?', (run_id,)).fetchone()
+                control = store.conn.execute('SELECT active_seconds,policy_json FROM run_control WHERE run_id=?', (run_id,)).fetchone()
+                run_state = store.conn.execute('SELECT state FROM runs WHERE run_id=?',(run_id,)).fetchone()
                 base_active = control[0]
                 def budget_hit():
                     searches = store.conn.execute('SELECT search_requests FROM runs WHERE run_id=?', (run_id,)).fetchone()[0]
@@ -186,15 +187,31 @@ def create_app(root=None, api_factory=None):
                 def auth_stop():
                     return stop.is_set() or budget_hit()
                 try:
-                    pause = NetworkGate(private / 'access.local.json').status()
-                    if pause.get('reason') and not (pause['reason']=='server_retry_wait' and pause.get('until') is not None and time.time() >= pause['until']):
-                        raise AccessPaused(pause['reason'])
                     if budget_hit():
                         raise CollectorError('local_budget_exhausted')
                     if stop.is_set():
                         raise CollectorError('paused_by_user')
                     api = (api_factory or BlueskyAPI)(private, dict(net, request_interval_seconds=config['request_interval_seconds']))
                     api.guard.should_stop = auth_stop
+                    access_guard=api.guard if hasattr(api.guard,'status') else NetworkGate(private/'access.local.json')
+                    pause = access_guard.status()
+                    if pause.get('reason'):
+                        temporary=pause['reason'] in ('rate_limited_429','server_retry_wait','temporary_server')
+                        wait=store.conn.execute("SELECT * FROM access_waits WHERE run_id=? AND status='waiting' ORDER BY wait_id DESC LIMIT 1",(run_id,)).fetchone() if temporary else None
+                        if wait:
+                            from .worker import normalize_run_policy
+                            policy=normalize_run_policy(control['policy_json'])
+                            recovered=access_guard.recover_temporary_wait(
+                                store,wait['wait_id'],
+                                authorized=policy.get('automatic_temporary_wait_recovery') is True,
+                                user_paused=bool(stop.is_set() or run_state and run_state['state']=='paused_manual'),
+                                max_attempts=policy['max_temporary_wait_attempts'],
+                                global_hourly_limit=policy['global_hourly_wait_limit'],
+                                confirmed_after_restart=confirmed_continue)
+                            if not recovered:
+                                raise AccessPaused(pause['reason'])
+                        else:
+                            raise AccessPaused(pause['reason'])
                     api.login()
                     if budget_hit():
                         raise CollectorError('local_budget_exhausted')
@@ -232,6 +249,7 @@ def create_app(root=None, api_factory=None):
     def start(identity):
         from .storage import Store
         from .scheduler import initialize_run
+        from .worker import normalize_run_policy
         with lock:
             idle()
             item, data = metadata(identity), payload()
@@ -242,13 +260,15 @@ def create_app(root=None, api_factory=None):
             if data.get('authorization') is not True or data.get('confirmation') != confirmation:
                 abort(400, '请先预览当前保存配置，并明确同意本轮真实请求')
             run_id = data.get('run_id')
+            confirmed_continue = run_id is not None
             path = directory(identity) / 'research.sqlite3'
             with Store(path) as store:
                 if run_id is None:
                     run_id = initialize_run(store, config)
                 else:
                     row = store.conn.execute('SELECT r.state,r.reason,c.config_json FROM runs r JOIN run_control c USING(run_id) WHERE r.run_id=?', (run_id,)).fetchone()
-                    if row is None or (row['state'] not in ('pending', 'paused_manual', 'paused_budget', 'running', 'stopped', 'paused_access') and not (row['state'] == 'failed' and row['reason'] == 'authentication_401')):
+                    same_run_recovery = row is not None and row['state']=='failed' and row['reason']=='malformed_or_unknown_response'
+                    if row is None or (row['state'] not in ('pending', 'paused_manual', 'paused_budget', 'running', 'stopped', 'paused_access') and not (row['state'] == 'failed' and row['reason'] == 'authentication_401') and not same_run_recovery):
                         abort(409, '本运行不可自动继续，请复核错误或覆盖状态')
                     legacy = store.conn.execute("SELECT COUNT(*) FROM tasks WHERE run_id=? AND state='incomplete' AND reason IN ('nonmonotonic_declared_time','nonmonotonic_declared_time_across_pages')", (run_id,)).fetchone()[0]
                     if legacy:
@@ -261,13 +281,67 @@ def create_app(root=None, api_factory=None):
                     if changes:
                         from .scheduler import extend_budget
                         extend_budget(store, run_id, **changes)
+                    if same_run_recovery:
+                        from .api import NetworkGate
+                        from .recovery import prepare_run_recovery
+                        try:
+                            prepare_run_recovery(store,run_id,confirmed=True,
+                                access_status=NetworkGate(private/'access.local.json').status())
+                        except ValueError as exc:
+                            abort(409,'本地原运行恢复预检未通过：'+str(exc))
+                policy_row=store.conn.execute('SELECT policy_json FROM run_control WHERE run_id=?',(run_id,)).fetchone()
+                policy=normalize_run_policy(policy_row[0] if policy_row else None)
+                policy['automatic_temporary_wait_recovery']=data.get('automatic_temporary_wait_recovery') is True
+                with store.conn:
+                    store.conn.execute('UPDATE run_control SET policy_json=? WHERE run_id=?',
+                                       (json.dumps(policy,sort_keys=True),run_id))
             (directory(identity) / ('run-%s.diagnostic.json' % run_id)).unlink(missing_ok=True)
             stop.clear()
             state.update(project=identity, run_id=run_id, error=None, action=None)
-            thread = threading.Thread(target=background, args=(identity, run_id, config, item['network']), daemon=True)
+            thread = threading.Thread(target=background, args=(identity, run_id, config, item['network'],confirmed_continue), daemon=True)
             state['thread'] = thread
             thread.start()
             return jsonify(run_id=run_id)
+
+    @app.get('/api/projects/<identity>/runs/<int:run_id>/recovery-preflight')
+    def run_recovery_preflight(identity, run_id):
+        from .api import NetworkGate
+        from .recovery import _run_frozen_plan_blockers, inspect_run_recovery
+        conn=connect(identity)
+        if conn is None:
+            abort(404,'项目数据库不存在')
+        try:
+            run=conn.execute('SELECT 1 FROM runs WHERE run_id=?',(run_id,)).fetchone()
+            if not run:
+                abort(404,'未知运行ID')
+            access=NetworkGate(private/'access.local.json')
+            result=inspect_run_recovery(conn,run_id,access_status=access.status())
+            plan_blockers=_run_frozen_plan_blockers(conn,run_id)
+            counts={row['state']:row['n'] for row in conn.execute(
+                "SELECT state,COUNT(*) n FROM tasks WHERE run_id=? GROUP BY state",(run_id,))}
+            cutoff=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
+            skipped=sum(counts.get(s,0) for s in ('incomplete','exhausted_unverified','failed','paused_access','window_deferred'))
+            target=result.get('target') or {}
+            if target.get('state') in ('incomplete','exhausted_unverified','failed','paused_access','window_deferred'):
+                skipped=max(0,skipped-1)
+            result.update(
+                pending_windows=sum(counts.get(s,0) for s in ('pending','running','partial','paused_manual','paused_budget')),
+                skipped_windows=skipped,
+                config_match=not plan_blockers,
+                database_integrity_ok=conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok',
+                foreign_keys_clear=not bool(conn.execute('PRAGMA foreign_key_check').fetchone()),
+                backup_status='not_required_read_only_preflight',
+            )
+            result['wait_counters']={
+                'recent_global_wait_count':access._recent_global_wait_count(),
+                'global_hourly_wait_limit':5,
+                'recent_run_wait_count':conn.execute('''SELECT COUNT(*) FROM access_waits
+                    WHERE run_id=? AND reason IN ('rate_limited_429','server_retry_wait','temporary_server')
+                    AND started_at>=?''',(run_id,cutoff)).fetchone()[0],
+            }
+            return jsonify(result)
+        finally:
+            conn.close()
 
     @app.post('/api/projects/<identity>/tasks/<int:task_id>/review')
     def review_legacy_task(identity, task_id):
@@ -326,9 +400,18 @@ def create_app(root=None, api_factory=None):
                         result['snapshot']['current_task'].pop('cursor', None)
                     from .monitor import window_diagnostics, quality_summary, recovery_candidates
                     from .api import NetworkGate
+                    gate=NetworkGate(private/'access.local.json')
                     result['windows'] = window_diagnostics(conn, run_id)
                     result['quality'] = quality_summary(conn, run_id)
-                    result['recovery_tasks'] = recovery_candidates(conn, run_id, NetworkGate(private / 'access.local.json').status())
+                    result['recovery_tasks'] = recovery_candidates(conn, run_id, gate.status())
+                    cutoff=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
+                    result['wait_counters']={
+                        'recent_global_wait_count':gate._recent_global_wait_count(),
+                        'global_hourly_wait_limit':result['snapshot']['run_policy']['global_hourly_wait_limit'],
+                        'recent_run_wait_count':conn.execute('''SELECT COUNT(*) FROM access_waits
+                            WHERE run_id=? AND reason IN ('rate_limited_429','server_retry_wait','temporary_server')
+                            AND started_at>=?''',(run_id,cutoff)).fetchone()[0],
+                    }
                     diagnostic_file = directory(identity) / ('run-%s.diagnostic.json' % run_id)
                     if not result['active'] and diagnostic_file.exists() and result['snapshot']['state'] in ('failed','paused_access'):
                         result['error'] = json.loads(diagnostic_file.read_text(encoding='utf-8'))
@@ -372,7 +455,10 @@ def create_app(root=None, api_factory=None):
     @app.get('/api/access')
     def access_status():
         from .api import NetworkGate
-        return jsonify(NetworkGate(private / 'access.local.json').status())
+        gate=NetworkGate(private / 'access.local.json')
+        result=gate.status()
+        result.update(recent_global_wait_count=gate._recent_global_wait_count(),global_hourly_wait_limit=5)
+        return jsonify(result)
 
     @app.post('/api/access/resume')
     def resume_access():
@@ -393,7 +479,7 @@ def create_app(root=None, api_factory=None):
                     audit = read_private(audit_path) or []
                     audit.append({'event':'user_confirmed_resume','at_utc':datetime.now(timezone.utc).isoformat(),'prior_pause':gate.state})
                     atomic_json(audit_path, audit)
-                    gate.resume_access()
+                    gate.resume_access(confirmed_after_restart=True)
             return jsonify(resumed=True)
 
     @app.post('/api/projects/<identity>/export')

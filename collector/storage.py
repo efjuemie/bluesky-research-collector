@@ -1,6 +1,7 @@
 """SQLite page-level commits. Each Store belongs to exactly one thread."""
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -19,10 +20,10 @@ CREATE TABLE IF NOT EXISTS project_meta(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS config_versions(config_id INTEGER PRIMARY KEY, snapshot_json TEXT NOT NULL,hash TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS runs(run_id INTEGER PRIMARY KEY,config_id INTEGER REFERENCES config_versions,started_at TEXT,state TEXT DEFAULT 'running',search_requests INTEGER DEFAULT 0,reason TEXT);
 CREATE TABLE IF NOT EXISTS keywords(keyword_id TEXT PRIMARY KEY,q TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS tasks(task_id INTEGER PRIMARY KEY,run_id INTEGER REFERENCES runs,keyword_id TEXT REFERENCES keywords,q TEXT,since TEXT,until TEXT,lang TEXT,state TEXT DEFAULT 'pending',cursor TEXT,page_count INTEGER DEFAULT 0,hits_first INTEGER,hits_last INTEGER,reason TEXT,UNIQUE(run_id,keyword_id,since,until,lang));
+CREATE TABLE IF NOT EXISTS tasks(task_id INTEGER PRIMARY KEY,run_id INTEGER REFERENCES runs,keyword_id TEXT REFERENCES keywords,q TEXT,since TEXT,until TEXT,lang TEXT,state TEXT DEFAULT 'pending',cursor TEXT,page_count INTEGER DEFAULT 0,hits_first INTEGER,hits_last INTEGER,reason TEXT,execution_state TEXT NOT NULL DEFAULT 'pending',coverage_quality TEXT NOT NULL DEFAULT 'pending',review_priority INTEGER NOT NULL DEFAULT 0,chain_generation INTEGER NOT NULL DEFAULT 0,UNIQUE(run_id,keyword_id,since,until,lang));
 CREATE TABLE IF NOT EXISTS posts(post_uri TEXT PRIMARY KEY,author_did TEXT,created_at_utc TEXT,valid INTEGER,text_valid INTEGER,data_json TEXT NOT NULL,observed_at TEXT);
 CREATE TABLE IF NOT EXISTS post_keyword(post_uri TEXT REFERENCES posts,keyword_id TEXT REFERENCES keywords,first_run INTEGER REFERENCES runs,last_run INTEGER REFERENCES runs,hit_count INTEGER DEFAULT 1,PRIMARY KEY(post_uri,keyword_id));
-CREATE TABLE IF NOT EXISTS page_audit(page_id INTEGER PRIMARY KEY,run_id INTEGER REFERENCES runs,task_id INTEGER REFERENCES tasks,page_number INTEGER,input_cursor_hash TEXT,output_cursor_hash TEXT,fingerprint TEXT,returned_count INTEGER,task_new INTEGER,global_new INTEGER,hits_total INTEGER,http_status INTEGER,elapsed_seconds REAL,observed_at TEXT,anomaly TEXT);
+CREATE TABLE IF NOT EXISTS page_audit(page_id INTEGER PRIMARY KEY,run_id INTEGER REFERENCES runs,task_id INTEGER REFERENCES tasks,page_number INTEGER,input_cursor_hash TEXT,output_cursor_hash TEXT,fingerprint TEXT,returned_count INTEGER,task_new INTEGER,global_new INTEGER,hits_total INTEGER,http_status INTEGER,elapsed_seconds REAL,observed_at TEXT,anomaly TEXT,attempt_id TEXT,chain_generation INTEGER NOT NULL DEFAULT 0,raw_count INTEGER,parsed_count INTEGER,quarantined_count INTEGER);
 CREATE TABLE IF NOT EXISTS page_captures(page_id INTEGER PRIMARY KEY REFERENCES page_audit,raw_count INTEGER NOT NULL,captured_at TEXT NOT NULL,warning_scan_version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS page_records(page_id INTEGER REFERENCES page_audit,record_index INTEGER,post_uri TEXT,created_at_raw TEXT,indexed_at TEXT,record_json TEXT NOT NULL,PRIMARY KEY(page_id,record_index));
 CREATE TABLE IF NOT EXISTS page_warnings(warning_id INTEGER PRIMARY KEY,page_id INTEGER REFERENCES page_audit,kind TEXT NOT NULL,count INTEGER NOT NULL,created_at TEXT NOT NULL,details_json TEXT NOT NULL,UNIQUE(page_id,kind));
@@ -30,9 +31,14 @@ CREATE INDEX IF NOT EXISTS warnings_page ON page_warnings(page_id,kind);
 CREATE TABLE IF NOT EXISTS page_time_bounds(page_id INTEGER PRIMARY KEY REFERENCES page_audit,first_created_at TEXT,last_created_at TEXT);
 CREATE TABLE IF NOT EXISTS post_hits(post_uri TEXT REFERENCES posts,task_id INTEGER REFERENCES tasks,run_id INTEGER REFERENCES runs,page_id INTEGER REFERENCES page_audit,PRIMARY KEY(post_uri,task_id));
 CREATE TABLE IF NOT EXISTS post_observations(observation_id INTEGER PRIMARY KEY,post_uri TEXT REFERENCES posts,post_cid TEXT,observed_at TEXT,data_json TEXT);
-CREATE TABLE IF NOT EXISTS errors(error_id INTEGER PRIMARY KEY,run_id INTEGER,task_id INTEGER,kind TEXT,created_at TEXT);
+CREATE TABLE IF NOT EXISTS errors(error_id INTEGER PRIMARY KEY,run_id INTEGER,task_id INTEGER,kind TEXT,created_at TEXT,attempt_id TEXT);
 CREATE TABLE IF NOT EXISTS error_details(error_id INTEGER PRIMARY KEY REFERENCES errors,diagnostic_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS invalid_records(record_id INTEGER PRIMARY KEY,page_id INTEGER REFERENCES page_audit,data_json TEXT);
+CREATE TABLE IF NOT EXISTS request_attempts(attempt_id TEXT PRIMARY KEY,run_id INTEGER NOT NULL REFERENCES runs,task_id INTEGER NOT NULL REFERENCES tasks,page_number INTEGER NOT NULL,chain_generation INTEGER NOT NULL DEFAULT 0,attempt_number INTEGER NOT NULL,cursor_hash TEXT,request_category TEXT NOT NULL DEFAULT 'search',started_at TEXT NOT NULL,completed_at TEXT,outcome TEXT NOT NULL DEFAULT 'started',http_status INTEGER,exception_class TEXT,error_kind TEXT,sdk_version TEXT,pydantic_version TEXT,field_path TEXT,error_type TEXT,content_type_class TEXT,response_bytes INTEGER,http_attempt_count INTEGER,retry_allowed INTEGER NOT NULL DEFAULT 0,retry_count INTEGER NOT NULL DEFAULT 0,next_retry_at TEXT,disposition TEXT,committed_page_id INTEGER REFERENCES page_audit,UNIQUE(run_id,task_id,chain_generation,page_number,attempt_number));
+CREATE INDEX IF NOT EXISTS request_attempts_run ON request_attempts(run_id,started_at);
+CREATE TABLE IF NOT EXISTS access_waits(wait_id INTEGER PRIMARY KEY,run_id INTEGER REFERENCES runs,task_id INTEGER REFERENCES tasks,attempt_id TEXT REFERENCES request_attempts,reason TEXT NOT NULL,started_at TEXT NOT NULL,deadline_utc REAL,automatic_authorized INTEGER NOT NULL DEFAULT 0,attempt_number INTEGER NOT NULL DEFAULT 1,status TEXT NOT NULL DEFAULT 'waiting',ended_at TEXT,outcome TEXT);
+CREATE INDEX IF NOT EXISTS access_waits_run ON access_waits(run_id,started_at);
+CREATE TABLE IF NOT EXISTS quarantine_records(quarantine_id INTEGER PRIMARY KEY,page_id INTEGER NOT NULL REFERENCES page_audit,record_index INTEGER NOT NULL,reason_kind TEXT NOT NULL,field_path TEXT,record_sha256 TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(page_id,record_index));
 CREATE INDEX IF NOT EXISTS posts_author_time ON posts(author_did,created_at_utc);
 CREATE INDEX IF NOT EXISTS posts_time ON posts(created_at_utc);
 CREATE INDEX IF NOT EXISTS hits_task ON post_hits(task_id,post_uri);
@@ -41,8 +47,8 @@ CREATE INDEX IF NOT EXISTS audit_run_task ON page_audit(run_id,task_id);
 CREATE TABLE IF NOT EXISTS daily_plans(run_id INTEGER REFERENCES runs,keyword_id TEXT REFERENCES keywords,local_date TEXT,since TEXT,until TEXT,root_task_id INTEGER REFERENCES tasks,PRIMARY KEY(run_id,keyword_id,local_date));
 CREATE TABLE IF NOT EXISTS task_plans(task_id INTEGER PRIMARY KEY REFERENCES tasks,parent_task_id INTEGER REFERENCES tasks,local_date TEXT,depth INTEGER,probe_source INTEGER DEFAULT 0,rule_version INTEGER DEFAULT 1,initial_minutes INTEGER);
 CREATE INDEX IF NOT EXISTS task_plan_parent ON task_plans(parent_task_id);
-CREATE TABLE IF NOT EXISTS run_control(run_id INTEGER PRIMARY KEY REFERENCES runs,config_json TEXT NOT NULL,active_seconds REAL DEFAULT 0,last_active_at TEXT);
-CREATE TABLE IF NOT EXISTS request_metrics(run_id INTEGER PRIMARY KEY REFERENCES runs,probe_search_calls INTEGER DEFAULT 0,pagination_search_calls INTEGER DEFAULT 0,logical_search_calls INTEGER DEFAULT 0,http_calls INTEGER DEFAULT 0,login_calls INTEGER DEFAULT 0,refresh_calls INTEGER DEFAULT 0,failed_calls INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS run_control(run_id INTEGER PRIMARY KEY REFERENCES runs,config_json TEXT NOT NULL,active_seconds REAL DEFAULT 0,last_active_at TEXT,policy_json TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS request_metrics(run_id INTEGER PRIMARY KEY REFERENCES runs,probe_search_calls INTEGER DEFAULT 0,pagination_search_calls INTEGER DEFAULT 0,logical_search_calls INTEGER DEFAULT 0,http_calls INTEGER DEFAULT 0,login_calls INTEGER DEFAULT 0,refresh_calls INTEGER DEFAULT 0,failed_calls INTEGER DEFAULT 0,response_decode_failures INTEGER,sdk_validation_failures INTEGER,application_parse_failures INTEGER,quarantined_records INTEGER,committed_pages INTEGER,replayed_requests INTEGER,rate_limit_events INTEGER,retry_attempts INTEGER,waiting_seconds INTEGER);
 CREATE TABLE IF NOT EXISTS post_run_quality(post_uri TEXT REFERENCES posts,run_id INTEGER REFERENCES runs,valid INTEGER,text_valid INTEGER,PRIMARY KEY(post_uri,run_id));
 CREATE TABLE IF NOT EXISTS run_events(event_id INTEGER PRIMARY KEY,run_id INTEGER REFERENCES runs,kind TEXT,created_at TEXT,details_json TEXT);
 '''
@@ -76,21 +82,32 @@ class Store:
         try:
             self.conn = sqlite3.connect(str(self.path), timeout=5)
             self.conn.row_factory = sqlite3.Row
+            self.conn.create_function('cursor_sha256',1,cursor_hash,deterministic=True)
             self.conn.execute('PRAGMA foreign_keys=ON')
             self.conn.execute('PRAGMA journal_mode=WAL')
             self.conn.execute('PRAGMA busy_timeout=5000')
             version = self.conn.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5):
+            if version not in (0, 1, 2, 3, 4, 5, 6):
                 raise ValueError('未知数据库 schema 版本')
-            if version in (1, 2, 3, 4):
+            if version in (1, 2, 3, 4, 5):
                 backup_path = Path(str(self.path) + '.backup-v%s-%s' % (version, datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')))
-                with sqlite3.connect(str(backup_path)) as backup:
+                backup=sqlite3.connect(str(backup_path))
+                try:
                     self.conn.backup(backup)
+                finally:
+                    backup.close()
+                os.chmod(backup_path,0o600)
+                with sqlite3.connect(str(backup_path)) as verify:
+                    if verify.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
+                        raise ValueError('迁移前一致性备份完整性检查失败')
+                    if verify.execute('PRAGMA foreign_key_check').fetchone():
+                        raise ValueError('迁移前一致性备份外键检查失败')
             with self.conn:
                 self.conn.execute('BEGIN')
                 for statement in SCHEMA.split(';'):
                     if statement.strip():
                         self.conn.execute(statement)
+                self._migrate_v6(version)
                 self.conn.execute('INSERT OR IGNORE INTO post_run_quality SELECT DISTINCT p.post_uri,h.run_id,p.valid,p.text_valid FROM posts p JOIN post_hits h USING(post_uri)')
                 from .diagnostics import safe_diagnostic, ACTIONS
                 for error in self.conn.execute('SELECT error_id,kind FROM errors WHERE error_id NOT IN (SELECT error_id FROM error_details)').fetchall():
@@ -116,13 +133,79 @@ class Store:
                     raise ValueError('迁移外键检查失败')
                 if version in (1, 2, 3, 4) and self.conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                     raise ValueError('迁移完整性检查失败')
-                self.conn.execute('PRAGMA user_version=5')
-                self.conn.execute("UPDATE tasks SET state='partial',reason='interrupted' WHERE state='running'")
+                self.conn.execute('PRAGMA user_version=6')
+                self.conn.execute("UPDATE tasks SET state='partial',reason='interrupted',execution_state='interrupted' WHERE state='running'")
         except BaseException:
             if hasattr(self, 'conn'):
                 self.conn.close()
             self.lock.release()
             raise
+
+    def _ensure_column(self, table, name, declaration):
+        columns = {row[1] for row in self.conn.execute('PRAGMA table_info("%s")' % table)}
+        if name not in columns:
+            self.conn.execute('ALTER TABLE "%s" ADD COLUMN "%s" %s' % (table, name, declaration))
+
+    def _migrate_v6(self, old_version):
+        """Additive v6 migration; preserve legacy task and audit fields verbatim."""
+        for table, name, declaration in (
+            ('tasks','execution_state',"TEXT NOT NULL DEFAULT 'pending'"),
+            ('tasks','coverage_quality',"TEXT NOT NULL DEFAULT 'pending'"),
+            ('tasks','review_priority','INTEGER NOT NULL DEFAULT 0'),
+            ('tasks','chain_generation','INTEGER NOT NULL DEFAULT 0'),
+            ('page_audit','attempt_id','TEXT'),
+            ('page_audit','chain_generation','INTEGER NOT NULL DEFAULT 0'),
+            ('page_audit','raw_count','INTEGER'),
+            ('page_audit','parsed_count','INTEGER'),
+            ('page_audit','quarantined_count','INTEGER'),
+            ('run_control','policy_json',"TEXT NOT NULL DEFAULT '{}'"),
+            ('errors','attempt_id','TEXT'),
+            ('request_metrics','response_decode_failures','INTEGER'),
+            ('request_metrics','sdk_validation_failures','INTEGER'),
+            ('request_metrics','application_parse_failures','INTEGER'),
+            ('request_metrics','quarantined_records','INTEGER'),
+            ('request_metrics','committed_pages','INTEGER'),
+            ('request_metrics','replayed_requests','INTEGER'),
+            ('request_metrics','rate_limit_events','INTEGER'),
+            ('request_metrics','retry_attempts','INTEGER'),
+            ('request_metrics','waiting_seconds','INTEGER'),
+        ):
+            self._ensure_column(table,name,declaration)
+
+        duplicate = self.conn.execute('''SELECT 1 FROM page_audit
+            GROUP BY task_id,chain_generation,page_number HAVING COUNT(*)>1 LIMIT 1''').fetchone()
+        if duplicate:
+            raise ValueError('v6迁移前发现重复分页审计身份；保留原库并先行复核')
+        self.conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS page_audit_chain_unique ON page_audit(task_id,chain_generation,page_number)')
+        self.conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS page_audit_attempt_unique ON page_audit(attempt_id) WHERE attempt_id IS NOT NULL')
+
+        if old_version >= 6:
+            return
+        for row in self.conn.execute('SELECT task_id FROM tasks').fetchall():
+            self._refresh_task_quality(row['task_id'])
+
+    def _refresh_task_quality(self, task_id):
+        from .quality import classify_window
+        row=self.conn.execute('''SELECT t.task_id,t.state,t.reason,t.page_count,t.chain_generation,t.since,t.until,
+            (t.cursor IS NOT NULL) AS cursor_present,cursor_sha256(t.cursor) AS cursor_hash,p.local_date
+            FROM tasks t LEFT JOIN task_plans p USING(task_id) WHERE t.task_id=?''',(task_id,)).fetchone()
+        if row is None:
+            raise ValueError('未知task')
+        task=dict(row)
+        pages=[dict(page) for page in self.conn.execute('''SELECT page_number,input_cursor_hash,output_cursor_hash,
+            hits_total,http_status,anomaly,returned_count,task_new,chain_generation,quarantined_count,page_id
+            FROM page_audit WHERE task_id=? ORDER BY chain_generation,page_number''',(task_id,))]
+        if any(page.get('anomaly') in ('nonmonotonic_declared_time','nonmonotonic_declared_time_across_pages') for page in pages):
+            from .recovery import declared_time_review_approved
+            for page in pages:
+                if page.get('anomaly') in ('nonmonotonic_declared_time','nonmonotonic_declared_time_across_pages') and declared_time_review_approved(self,task_id,page['page_id']):
+                    page['anomaly']=None
+        actual=self.conn.execute('SELECT COUNT(DISTINCT post_uri) FROM post_hits WHERE task_id=?',(task_id,)).fetchone()[0]
+        quarantined=self.conn.execute('SELECT COUNT(*) FROM quarantine_records q JOIN page_audit a USING(page_id) WHERE a.task_id=?',(task_id,)).fetchone()[0]
+        result=classify_window(task,actual,pages,quarantined)
+        self.conn.execute('UPDATE tasks SET execution_state=?,coverage_quality=?,review_priority=? WHERE task_id=?',
+                          (result['execution_state'],result['coverage_quality'],result['review_priority'],task_id))
+        return result
 
     def close(self):
         self.conn.close()
@@ -186,7 +269,102 @@ class Store:
                 result['diagnostic'] = json.loads(diagnostic[0])
         return result
 
-    def record_error(self, run_id, task_id, kind, diagnostic=None):
+    def begin_attempt(self, task_id, attempt_id, request_category='search'):
+        """Persist a logical request before it can reach the network."""
+        if not isinstance(attempt_id,str) or not attempt_id or len(attempt_id)>80:
+            raise ValueError('attempt_id无效')
+        if request_category not in ('search','login','refresh','other'):
+            raise ValueError('request_category无效')
+        task=self.task(task_id)
+        attempt_number=self.conn.execute('''SELECT COALESCE(MAX(attempt_number),0)+1 FROM request_attempts
+            WHERE run_id=? AND task_id=? AND chain_generation=? AND page_number=?''',
+            (task['run_id'],task_id,task['chain_generation'],task['page_count']+1)).fetchone()[0]
+        with self.transaction():
+            self.conn.execute('''INSERT INTO request_attempts(attempt_id,run_id,task_id,page_number,chain_generation,
+                attempt_number,cursor_hash,request_category,started_at) VALUES(?,?,?,?,?,?,?,?,?)''',
+                (attempt_id,task['run_id'],task_id,task['page_count']+1,task['chain_generation'],attempt_number,
+                 cursor_hash(task['cursor']),request_category,now()))
+            self.conn.execute('UPDATE runs SET search_requests=search_requests+1 WHERE run_id=?',(task['run_id'],))
+            metrics=self.conn.execute('SELECT 1 FROM request_metrics WHERE run_id=?',(task['run_id'],)).fetchone()
+            if metrics:
+                category='probe_search_calls' if task['page_count']==0 else 'pagination_search_calls'
+                self.conn.execute('UPDATE request_metrics SET logical_search_calls=logical_search_calls+1,'+category+'='+category+'+1 WHERE run_id=?',(task['run_id'],))
+                if attempt_number>1:
+                    self.conn.execute('UPDATE request_metrics SET retry_attempts=COALESCE(retry_attempts,0)+1 WHERE run_id=?',(task['run_id'],))
+        return dict(attempt_id=attempt_id,run_id=task['run_id'],task_id=task_id,page_number=task['page_count']+1,
+                    chain_generation=task['chain_generation'],attempt_number=attempt_number,
+                    cursor_hash=cursor_hash(task['cursor']))
+
+    def update_attempt(self, attempt_id, outcome=None, **fields):
+        allowed={
+            'http_status','exception_class','error_kind','sdk_version','pydantic_version','field_path','error_type',
+            'content_type_class','response_bytes','http_attempt_count','retry_allowed','retry_count','next_retry_at','disposition',
+        }
+        if set(fields)-allowed:
+            raise ValueError('attempt字段不允许')
+        if outcome is not None and outcome not in ('started','response_received','committed','failed','retry_wait','paused','not_sent','fallback_recovered'):
+            raise ValueError('attempt outcome无效')
+        for name in ('exception_class','error_type'):
+            value=fields.get(name)
+            if value is not None and (not isinstance(value,str) or len(value)>80 or not value.replace('_','').isalnum()):
+                raise ValueError(name+'无效')
+        if fields.get('field_path') is not None:
+            allowed_paths={'posts','cursor','hitsTotal','uri','cid','record','author','createdAt','indexedAt','text',
+                           'posts.uri','posts.record','posts.record.createdAt','posts.indexedAt','posts.author'}
+            if fields['field_path'] not in allowed_paths:
+                fields['field_path']='other'
+        if fields.get('content_type_class') not in (None,'json','text','html','other','missing','unknown'):
+            fields['content_type_class']='other'
+        if 'retry_allowed' in fields:
+            fields['retry_allowed']=int(fields['retry_allowed'] is True)
+        for name in ('response_bytes','http_attempt_count','retry_count','http_status'):
+            if name in fields and (isinstance(fields[name],bool) or not isinstance(fields[name],int) or fields[name]<0):
+                raise ValueError(name+'无效')
+        if 'http_status' in fields and fields['http_status'] and fields['http_status']>599:
+            raise ValueError('http_status无效')
+        assignments=[]
+        values=[]
+        for name,value in fields.items():
+            assignments.append(name+'=?')
+            values.append(value)
+        if outcome is not None:
+            assignments.append('outcome=?'); values.append(outcome)
+            if outcome not in ('started','response_received'):
+                assignments.append('completed_at=?'); values.append(now())
+        if not assignments:
+            return
+        values.append(attempt_id)
+        with self.transaction():
+            changed=self.conn.execute('UPDATE request_attempts SET '+','.join(assignments)+' WHERE attempt_id=?',values).rowcount
+            if not changed:
+                raise ValueError('未知attempt_id')
+
+    def begin_access_wait(self, run_id, reason, deadline_utc=None, automatic_authorized=False,
+                          task_id=None, attempt_id=None, attempt_number=1):
+        if reason not in ('rate_limited_429','server_retry_wait','temporary_server'):
+            raise ValueError('等待原因无效')
+        if deadline_utc is not None and (isinstance(deadline_utc,bool) or not isinstance(deadline_utc,(int,float))):
+            raise ValueError('等待截止时间无效')
+        if isinstance(attempt_number,bool) or not isinstance(attempt_number,int) or attempt_number<1:
+            raise ValueError('等待次数无效')
+        with self.transaction():
+            cursor=self.conn.execute('''INSERT INTO access_waits(run_id,task_id,attempt_id,reason,started_at,deadline_utc,
+                automatic_authorized,attempt_number) VALUES(?,?,?,?,?,?,?,?)''',
+                (run_id,task_id,attempt_id,reason,now(),deadline_utc,int(automatic_authorized is True),attempt_number))
+            return cursor.lastrowid
+
+    def finish_access_wait(self, wait_id, status, outcome):
+        if status not in ('waiting','finished','cancelled','manual_review'):
+            raise ValueError('等待状态无效')
+        if outcome not in ('retry_succeeded','retry_pending','paused_manual','attempt_limit','deadline_unknown','access_changed'):
+            raise ValueError('等待结果无效')
+        with self.transaction():
+            changed=self.conn.execute('UPDATE access_waits SET status=?,ended_at=?,outcome=? WHERE wait_id=? AND status=?',
+                (status,now(),outcome,wait_id,'waiting')).rowcount
+            if not changed:
+                raise ValueError('等待记录不存在或已结束')
+
+    def record_error(self, run_id, task_id, kind, diagnostic=None, attempt_id=None):
         from .diagnostics import safe_diagnostic, ACTIONS
         diagnostic = diagnostic if isinstance(diagnostic, dict) else {}
         allowed_kinds = set(ACTIONS) | {'temporary_server','local_error','malformed_response','malformed_posts','malformed_hits_total','malformed_post'}
@@ -207,23 +385,65 @@ class Store:
         path = diagnostic.get('request_path')
         if path in ('/xrpc/com.atproto.server.createSession','/xrpc/com.atproto.server.refreshSession','/xrpc/app.bsky.feed.searchPosts'):
             request['request_path'] = path
-        safe = safe_diagnostic(kind, stage, status, diagnostic.get('official_error_code'), request)
+        safe = safe_diagnostic(kind, stage, status, diagnostic.get('official_error_code'), request,
+            diagnostic.get('wait_until_epoch'),
+            exception_class=diagnostic.get('exception_class'),
+            sdk_version=diagnostic.get('sdk_version'), pydantic_version=diagnostic.get('pydantic_version'),
+            field_path=diagnostic.get('field_path'), error_type=diagnostic.get('error_type'),
+            content_type_class=diagnostic.get('content_type_class'), response_bytes=diagnostic.get('response_bytes'),
+            http_attempt_count=diagnostic.get('http_attempt_count'), disposition=diagnostic.get('disposition'))
         with self.transaction():
-            error_id = self.conn.execute('INSERT INTO errors(run_id,task_id,kind,created_at) VALUES(?,?,?,?)',(run_id,task_id,kind,now())).lastrowid
+            error_id = self.conn.execute('INSERT INTO errors(run_id,task_id,kind,created_at,attempt_id) VALUES(?,?,?,?,?)',(run_id,task_id,kind,now(),attempt_id)).lastrowid
             self.conn.execute('INSERT INTO error_details VALUES(?,?)',(error_id,json_value(safe)))
         return safe
 
     def set_state(self, task_id, state, reason=None):
         with self.conn:
             self.conn.execute('UPDATE tasks SET state=?,reason=? WHERE task_id=?',(state,reason,task_id))
+            self._refresh_task_quality(task_id)
 
-    def record_page(self, task_id, records, output_cursor, hits_total, fingerprint, elapsed=0, anomaly=None, fail_hook=None, raw_posts=None, warnings=None):
+    def record_page(self, task_id, records, output_cursor, hits_total, fingerprint, elapsed=0, anomaly=None, fail_hook=None,
+                    raw_posts=None, warnings=None, attempt_id=None, quarantine=None):
         task = self.task(task_id)
         task_new = global_new = 0
         stamp = now()
+        raw_count=len(raw_posts) if raw_posts is not None else len(records)
+        quarantined=list(quarantine or [])
+        for index,record in enumerate(records):
+            if not record.get('post_uri') and not any(item.get('record_index')==index for item in quarantined):
+                source=raw_posts[index] if raw_posts is not None else record
+                payload=json_value(public_post(source))
+                quarantined.append(dict(record_index=index,reason_kind='missing_post_uri',field_path='post.uri',
+                                        record_sha256=hashlib.sha256(payload.encode()).hexdigest()))
+        indexes=set()
+        for item in quarantined:
+            index=item.get('record_index')
+            if isinstance(index,bool) or not isinstance(index,int) or not 0<=index<raw_count or index in indexes:
+                raise ValueError('隔离记录页内序号无效')
+            indexes.add(index)
+            if item.get('reason_kind') not in ('missing_post_uri','invalid_post_uri','malformed_post','invalid_core_identifier'):
+                raise ValueError('隔离记录原因无效')
+            digest=item.get('record_sha256')
+            if not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):
+                raise ValueError('隔离记录摘要无效')
+        parsed_count=raw_count-len(quarantined)
         with self.conn:
-            page = self.conn.execute('INSERT INTO page_audit(run_id,task_id,page_number,input_cursor_hash,output_cursor_hash,fingerprint,returned_count,hits_total,http_status,elapsed_seconds,observed_at,anomaly) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                (task['run_id'],task_id,task['page_count']+1,cursor_hash(task['cursor']),cursor_hash(output_cursor),fingerprint,len(records),hits_total,200,elapsed,stamp,anomaly)).lastrowid
+            page_number=task['page_count']+1
+            generation=task.get('chain_generation',0)
+            if attempt_id is not None:
+                attempt=self.conn.execute('SELECT run_id,task_id,page_number,chain_generation,outcome FROM request_attempts WHERE attempt_id=?',(attempt_id,)).fetchone()
+                if not attempt or (attempt['run_id'],attempt['task_id'],attempt['page_number'],attempt['chain_generation'])!=(task['run_id'],task_id,page_number,generation):
+                    raise ValueError('页与请求尝试身份不匹配')
+                if attempt['outcome'] not in ('started','response_received'):
+                    raise ValueError('请求尝试已结束，不能提交页面')
+            page = self.conn.execute('''INSERT INTO page_audit(run_id,task_id,page_number,input_cursor_hash,output_cursor_hash,
+                fingerprint,returned_count,hits_total,http_status,elapsed_seconds,observed_at,anomaly,attempt_id,
+                chain_generation,raw_count,parsed_count,quarantined_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (task['run_id'],task_id,page_number,cursor_hash(task['cursor']),cursor_hash(output_cursor),fingerprint,
+                 len(records),hits_total,200,elapsed,stamp,anomaly,attempt_id,generation,raw_count,parsed_count,len(quarantined))).lastrowid
+            for item in quarantined:
+                self.conn.execute('''INSERT INTO quarantine_records(page_id,record_index,reason_kind,field_path,record_sha256,created_at)
+                    VALUES(?,?,?,?,?,?)''',(page,item['record_index'],item['reason_kind'],item.get('field_path'),item['record_sha256'],stamp))
             if raw_posts is not None:
                 if len(raw_posts) != len(records):
                     raise ValueError('原始API页与规范化记录数量不一致')
@@ -238,15 +458,24 @@ class Store:
                 self.conn.execute('INSERT INTO page_warnings(page_id,kind,count,created_at,details_json) VALUES(?,?,?,?,?)',(page,warning['kind'],warning['count'],stamp,json_value(warning.get('details',{}))))
             times = [record['created_at_utc'] for record in records if record.get('created_at_utc')]
             self.conn.execute('INSERT INTO page_time_bounds VALUES(?,?,?)',(page,times[0] if times else None,times[-1] if times else None))
-            for record in records:
+            quarantine_by_index={item['record_index']:item for item in quarantined}
+            for record_index,record in enumerate(records):
+                if record_index in quarantine_by_index:
+                    item=quarantine_by_index[record_index]
+                    evidence=dict(record_index=record_index,reason_kind=item['reason_kind'],field_path=item.get('field_path'))
+                    self.conn.execute('INSERT INTO invalid_records(page_id,data_json) VALUES(?,?)',(page,json_value(evidence)))
+                    continue
                 uri = record.get('post_uri')
                 if not uri:
-                    self.conn.execute('INSERT INTO invalid_records(page_id,data_json) VALUES(?,?)',(page,json_value(record)))
+                    self.conn.execute('INSERT INTO invalid_records(page_id,data_json) VALUES(?,?)',(page,json_value(dict(record_index=record_index,reason_kind='missing_post_uri'))))
                     continue
                 previous = self.conn.execute('SELECT data_json FROM posts WHERE post_uri=?',(uri,)).fetchone()
                 merged = json.loads(previous[0]) if previous else {}
                 # Missing values do not erase known fields; counts are latest, not max.
                 merged.update({k:v for k,v in record.items() if v is not None})
+                for key in ('like_count','reply_count','repost_count','quote_count'):
+                    if key in record and record[key] is None:
+                        merged.setdefault(key,None)
                 encoded = json_value(merged)
                 global_new += int(previous is None)
                 if previous and previous[0] != encoded:
@@ -261,7 +490,16 @@ class Store:
             if fail_hook:
                 fail_hook()
             self.conn.execute('UPDATE page_audit SET task_new=?,global_new=? WHERE page_id=?',(task_new,global_new,page))
-            self.conn.execute('UPDATE tasks SET cursor=?,page_count=page_count+1,hits_first=CASE WHEN page_count=0 THEN ? ELSE hits_first END,hits_last=?,state=? WHERE task_id=?',(output_cursor,hits_total,hits_total,'running',task_id))
+            self.conn.execute('''UPDATE tasks SET cursor=?,page_count=page_count+1,
+                hits_first=CASE WHEN page_count=0 THEN ? ELSE hits_first END,hits_last=?,state='running',
+                coverage_quality='unknown' WHERE task_id=?''',
+                (output_cursor,hits_total,hits_total,task_id))
+            if attempt_id is not None:
+                self.conn.execute('''UPDATE request_attempts SET outcome='committed',completed_at=?,http_status=COALESCE(http_status,200),
+                    disposition=COALESCE(disposition,'page_committed'),committed_page_id=? WHERE attempt_id=?''',(stamp,page,attempt_id))
+            self.conn.execute('''UPDATE request_metrics SET committed_pages=COALESCE(committed_pages,0)+1,
+                quarantined_records=COALESCE(quarantined_records,0)+? WHERE run_id=?''',(len(quarantined),task['run_id']))
+            self._refresh_task_quality(task_id)
         return task_new, global_new
 
     def valid_count(self, run_id=None):
@@ -303,8 +541,9 @@ class Store:
                 child = self.conn.execute('INSERT INTO tasks(run_id,keyword_id,q,since,until,lang) VALUES(?,?,?,?,?,?)',(parent['run_id'],parent['keyword_id'],parent['q'],since,until,parent['lang'])).lastrowid
                 self.conn.execute('INSERT INTO task_plans(task_id,parent_task_id,local_date,depth) VALUES(?,?,?,?)',(child,task_id,plan['local_date'],plan['depth']+1))
                 ids.append(child)
-            self.conn.execute("UPDATE tasks SET state='partitioned',reason='normal_density_partition' WHERE task_id=?",(task_id,))
+            self.conn.execute("UPDATE tasks SET state='partitioned',reason='normal_density_partition',execution_state='partitioned',coverage_quality='partitioned' WHERE task_id=?",(task_id,))
             self.conn.execute('UPDATE task_plans SET probe_source=? WHERE task_id=?',(int(parent['page_count']>0),task_id))
+            self._refresh_task_quality(task_id)
             if fail_hook:
                 fail_hook()
         return ids

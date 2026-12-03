@@ -70,7 +70,8 @@ def test_99_with_cursor_continues_and_cross_keyword_dedup(db):
 ])
 def test_page_outcomes(db,page,state,reason):
     task=setup_task(db)
-    result=run_task(db,MockAPI([page]),task)
+    responses=[page,page] if reason in ('malformed_response','malformed_hits_total') else [page]
+    result=run_task(db,MockAPI(responses),task)
     assert (result['state'],result['reason'])==(state,reason)
 
 
@@ -219,13 +220,14 @@ def test_network_gate_spacing_stop_and_global_pause(tmp_path):
     assert ticks[0]>=2 and gate.counters['search']==2
     gate.after(httpx.Response(429,headers={'Retry-After':'60'},request=request))
     new=NetworkGate(gate.path,2)
-    assert new.state['until']==1060
+    assert new.state['until']==1061
     with pytest.raises(AccessPaused):
         new.before(request)
     gate.wall=lambda:1050
     with pytest.raises(AccessPaused):
         gate.resume_access()
     gate.wall=lambda:1061
+    ticks[0]=gate._monotonic_wait_deadline
     gate.resume_access()
     gate.should_stop=lambda:True
     with pytest.raises(CollectorError):
@@ -234,8 +236,8 @@ def test_network_gate_spacing_stop_and_global_pause(tmp_path):
 
 
 def test_retry_headers():
-    assert retry_deadline({'retry-after':'20'},lambda:100)==120
-    assert retry_deadline({'ratelimit-reset':'200'},lambda:100)==200
+    assert retry_deadline({'retry-after':'20'},lambda:100)==121
+    assert retry_deadline({'ratelimit-reset':'200'},lambda:100)==201
     assert retry_deadline({'retry-after':'Wed, 02 Dec 2026 12:00:00 GMT'},lambda:0)>0
     assert retry_deadline({'retry-after':'unknown'},lambda:0) is None
 
@@ -392,7 +394,7 @@ def test_v1_to_v2_schema_migration(tmp_path):
         db.conn.execute('PRAGMA user_version=1')
         db.conn.commit()
     with Store(path) as db:
-        assert db.conn.execute('PRAGMA user_version').fetchone()[0]==5
+        assert db.conn.execute('PRAGMA user_version').fetchone()[0]==6
         assert db.conn.execute('SELECT count(*) FROM page_time_bounds').fetchone()[0]==0
         assert db.valid_count()==1
         assert db.task(task)['cursor']=='a'
@@ -480,7 +482,7 @@ def test_challenge_preserves_explicit_server_wait(tmp_path):
     gate=NetworkGate(tmp_path/'private'/'access.local.json',0.001,wall=lambda:ticks[0])
     with pytest.raises(AccessPaused,match='access_challenge'):
         gate.after(httpx.Response(429,headers={'cf-mitigated':'challenge','Retry-After':'60'}))
-    assert read_private(gate.path)['until']==1060
+    assert read_private(gate.path)['until']==1061
     ticks[0]=1059
     with pytest.raises(AccessPaused,match='server_wait_not_finished'):
         gate.resume_access()

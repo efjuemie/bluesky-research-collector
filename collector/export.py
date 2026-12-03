@@ -1,6 +1,6 @@
 """Streaming CSV/XLSX research exports from a single consistent SQLite snapshot."""
 import csv
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -9,8 +9,10 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from zoneinfo import ZoneInfo
 
 from .parser import parse_time
+from .quality import classify_window
 
 XLSX_MAX_ROWS = 1048576
 POST_FIELDS = ['post_uri','post_cid','post_url','text','created_at_raw','created_at_utc',
@@ -34,6 +36,29 @@ def safe_cell(value):
 def safe_filename(q, keyword_id):
     slug=re.sub(r'[^\w-]+','_',q,flags=re.UNICODE).strip('_')[:50] or 'query'
     return slug+'__'+hashlib.sha256(keyword_id.encode()).hexdigest()[:12]+'.csv'
+
+
+def _cursor_hash(value):
+    return hashlib.sha256(value.encode()).hexdigest() if isinstance(value, str) and value else None
+
+
+def _critical_date(task, timezone_name):
+    if task.get('local_date'):
+        try:
+            local_day = date.fromisoformat(str(task['local_date'])[:10])
+            return local_day.month == 11 and 3 <= local_day.day <= 5
+        except ValueError:
+            return None
+    try:
+        start, end = parse_time(task['since']), parse_time(task['until'])
+        zone = ZoneInfo(timezone_name or 'America/New_York')
+        first = start.astimezone(zone).date()
+        last = (end - timedelta(microseconds=1)).astimezone(zone).date()
+        return any(first.year <= year <= last.year and
+                   first <= date(year, 11, day) <= last
+                   for year in range(first.year, last.year + 1) for day in (3, 4, 5))
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
 
 
 def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=None,
@@ -64,6 +89,10 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
         conn.execute('SELECT COUNT(*) FROM posts').fetchone()
         snapshot_at=datetime.now(timezone.utc).isoformat()
         tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        def table_columns(table):
+            if table not in tables:
+                return set()
+            return {row[1] for row in conn.execute('PRAGMA table_info('+table+')')}
         schema=conn.execute('PRAGMA user_version').fetchone()[0]
         def in_range(value):
             try:
@@ -208,7 +237,257 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
         task_fields=[row[1] for row in conn.execute('PRAGMA table_info(tasks)')]
         extras=['parent_task_id','local_date','depth','probe_source','rule_version','initial_minutes'] if 'task_plans' in tables else []
         task_sql='SELECT t.*'+(',p.parent_task_id,p.local_date,p.depth,p.probe_source,p.rule_version,p.initial_minutes' if extras else '')+' FROM selected_tasks t'+(' LEFT JOIN task_plans p USING(task_id)' if extras else '')+' ORDER BY t.run_id,t.since,t.keyword_id'
-        write('slice_coverage',task_fields+extras,rows(task_sql))
+        slice_fields=task_fields+extras+['cursor_present','cursor_hash']
+        def slice_rows():
+            for row in conn.execute(task_sql):
+                value=dict(row)
+                cursor=value.get('cursor')
+                value['cursor_present']=cursor is not None
+                value['cursor_hash']=_cursor_hash(cursor)
+                if 'cursor' in value:
+                    value['cursor']='[REDACTED]' if cursor else None
+                yield value
+        write('slice_coverage',slice_fields,slice_rows())
+
+        window_quality_by_task={}
+        def window_quality_rows():
+            has_plans='task_plans' in tables
+            plan_join=' LEFT JOIN task_plans p USING(task_id)' if has_plans else ''
+            local_date='p.local_date' if has_plans else 'NULL'
+            timezone_by_run={}
+            if 'run_control' in tables:
+                for control in conn.execute('SELECT run_id,config_json FROM run_control'):
+                    try:
+                        timezone_by_run[control['run_id']]=json.loads(control['config_json']).get('timezone')
+                    except (TypeError,ValueError):
+                        timezone_by_run[control['run_id']]=None
+            actual_counts={row['task_id']:row['actual_count'] for row in conn.execute('''
+                SELECT task_id,COUNT(DISTINCT post_uri) actual_count FROM post_hits
+                WHERE task_id IN (SELECT task_id FROM selected_tasks) GROUP BY task_id''')} if 'post_hits' in tables else {}
+            quarantined_counts={}
+            if 'quarantine_records' in tables and 'page_audit' in tables:
+                quarantined_counts={row['task_id']:row['quarantined_count'] for row in conn.execute('''
+                    SELECT a.task_id,COUNT(*) quarantined_count FROM quarantine_records q
+                    JOIN page_audit a USING(page_id) JOIN selected_tasks t USING(task_id)
+                    GROUP BY a.task_id''')}
+            page_columns=table_columns('page_audit')
+            page_names=('page_id','task_id','page_number','input_cursor_hash','output_cursor_hash','hits_total',
+                        'http_status','anomaly','chain_generation','returned_count','task_new','quarantined_count')
+            if 'page_audit' in tables:
+                page_select=','.join('a.'+name if name in page_columns else 'NULL AS '+name for name in page_names)
+                page_order=','.join('a.'+name for name in ('task_id','chain_generation','page_number') if name in page_columns) or '1'
+                page_map={}
+                for page in conn.execute('SELECT '+page_select+' FROM page_audit a JOIN selected_tasks t USING(task_id) ORDER BY '+page_order):
+                    page_map.setdefault(page['task_id'],[]).append(dict(page))
+            else:
+                page_map={}
+            if 'run_events' in tables and 'page_id' in page_columns:
+                from .recovery import DECLARED_ORDER, declared_time_review_approved
+                for task_id,pages in page_map.items():
+                    for page in pages:
+                        if page.get('anomaly') in DECLARED_ORDER and declared_time_review_approved(conn,task_id,page['page_id']):
+                            # Classification uses the same exact approval digest as storage;
+                            # the separate page_audit export retains the original anomaly.
+                            page['anomaly']=None
+            task_select='SELECT t.*,'+local_date+' local_date FROM selected_tasks t'+plan_join+' ORDER BY t.run_id,t.since,t.keyword_id'
+            for row in conn.execute(task_select):
+                task=dict(row)
+                cursor=task.get('cursor')
+                task['cursor_present']=cursor is not None
+                task['cursor_hash']=_cursor_hash(cursor)
+                task.pop('cursor',None)
+                actual=actual_counts.get(task['task_id'],0)
+                pages=page_map.get(task['task_id'],[])
+                quarantine_count=quarantined_counts.get(task['task_id'])
+                if quarantine_count is None:
+                    quarantine_count=sum(page.get('quarantined_count') or 0 for page in pages)
+                result=classify_window(task,actual,pages,quarantine_count)
+                window_quality_by_task[task['task_id']]=result
+                yield {
+                    'task_id':task.get('task_id'),'q':task.get('q'),'local_date':task.get('local_date'),
+                    'since':task.get('since'),'until':task.get('until'),
+                    'execution_state':result['execution_state'],'coverage_quality':result['coverage_quality'],
+                    'reported_count':result['reported_count'],'actual_count':result['actual_count'],
+                    'count_gap':result['count_gap'],'gap_fraction':result['gap_fraction'],
+                    'report_stable':result['report_stable'],'page_count':task.get('page_count') or 0,
+                    'cursor_exhausted':result['cursor_exhausted'],'review_priority':result['review_priority'],
+                    'critical_date':_critical_date(task,timezone_by_run.get(task.get('run_id'))),
+                }
+        write('window_quality',['task_id','q','local_date','since','until','execution_state','coverage_quality',
+              'reported_count','actual_count','count_gap','gap_fraction','report_stable','page_count',
+              'cursor_exhausted','review_priority','critical_date'],window_quality_rows())
+        def strict_report_verified(task_id):
+            result=window_quality_by_task.get(task_id)
+            return bool(result and result['cursor_exhausted'] and
+                        result['coverage_quality'] in ('report_matched','empty_reported'))
+
+        if 'request_attempts' in tables:
+            attempt_fields=[field for field in conn.execute('PRAGMA table_info(request_attempts)')
+                            if field[1] != 'cursor']
+            attempt_fields=[field[1] for field in attempt_fields]
+            def attempt_rows():
+                sql='SELECT a.* FROM request_attempts a JOIN selected_tasks t USING(task_id) ORDER BY a.started_at,a.attempt_id'
+                for row in conn.execute(sql):
+                    value=dict(row)
+                    value['attempt_id']=value.get('attempt_id') if re.fullmatch(r'[0-9a-f]{32}',str(value.get('attempt_id') or '')) else None
+                    value['cursor_hash']=value.get('cursor_hash') if re.fullmatch(r'[0-9a-f]{64}',str(value.get('cursor_hash') or '')) else None
+                    for field in ('exception_class','error_type'):
+                        if value.get(field) is not None and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}',str(value[field])):
+                            value[field]=None
+                    for field in ('error_kind','disposition'):
+                        if value.get(field) is not None and not re.fullmatch(r'[a-z][a-z0-9_]{0,79}',str(value[field])):
+                            value[field]=None
+                    for field in ('sdk_version','pydantic_version'):
+                        if value.get(field) is not None and not re.fullmatch(r'[0-9][A-Za-z0-9.+_-]{0,39}',str(value[field])):
+                            value[field]=None
+                    safe_paths={'posts','cursor','hitsTotal','uri','cid','record','author','createdAt','indexedAt','text',
+                                'posts.uri','posts.record','posts.record.createdAt','posts.indexedAt','posts.author'}
+                    if value.get('field_path') not in safe_paths:
+                        value['field_path']='other' if value.get('field_path') is not None else None
+                    if value.get('content_type_class') not in ('json','text','html','other','missing','unknown'):
+                        value['content_type_class']='other' if value.get('content_type_class') is not None else None
+                    for field in ('started_at','completed_at','next_retry_at'):
+                        if value.get(field) is not None:
+                            try:
+                                parse_time(value[field])
+                            except (TypeError,ValueError):
+                                value[field]=None
+                    yield value
+            write('request_attempts',attempt_fields,attempt_rows())
+        else:
+            write('request_attempts',['run_id','task_id','attempt_id','page_number','cursor_hash','outcome','status'],
+                  iter([dict(status='unavailable_legacy_schema')]))
+
+        if 'access_waits' in tables:
+            wait_fields=[row[1] for row in conn.execute('PRAGMA table_info(access_waits)') if row[1] != 'cursor']
+            def wait_rows():
+                sql='''SELECT w.* FROM access_waits w WHERE w.task_id IN (SELECT task_id FROM selected_tasks)
+                    OR (w.task_id IS NULL AND w.run_id IN (SELECT DISTINCT run_id FROM source_tasks)) ORDER BY w.started_at,w.wait_id'''
+                for row in conn.execute(sql):
+                    value=dict(row)
+                    value['attempt_id']=value.get('attempt_id') if re.fullmatch(r'[0-9a-f]{32}',str(value.get('attempt_id') or '')) else None
+                    for field in ('started_at','ended_at'):
+                        if value.get(field) is not None:
+                            try:
+                                parse_time(value[field])
+                            except (TypeError,ValueError):
+                                value[field]=None
+                    if value.get('reason') not in ('rate_limited_429','server_retry_wait','temporary_server'):
+                        value['reason']='other'
+                    if value.get('status') not in ('waiting','finished','cancelled','manual_review'):
+                        value['status']='other'
+                    if value.get('outcome') not in ('retry_succeeded','retry_pending','paused_manual','attempt_limit','deadline_unknown','access_changed'):
+                        value['outcome']='other' if value.get('outcome') is not None else None
+                    yield value
+            write('access_waits',wait_fields,wait_rows())
+        else:
+            write('access_waits',['wait_id','run_id','task_id','reason','started_at','deadline_utc','status','outcome'],
+                  iter([dict(status='unavailable_legacy_schema')]))
+
+        if 'quarantine_records' in tables and 'page_audit' in tables:
+            def quarantine_rows():
+                sql='''SELECT a.run_id,a.task_id,a.page_id,a.page_number,t.keyword_id,t.q,t.since,t.until,
+                    q.reason_kind,q.field_path,COUNT(*) quarantined_records,a.raw_count,a.parsed_count,
+                    a.quarantined_count page_quarantined_count
+                    FROM quarantine_records q JOIN page_audit a USING(page_id)
+                    JOIN selected_tasks t USING(task_id)
+                    GROUP BY a.run_id,a.task_id,a.page_id,a.page_number,t.keyword_id,t.q,t.since,t.until,
+                    q.reason_kind,q.field_path,a.raw_count,a.parsed_count,a.quarantined_count
+                    ORDER BY a.run_id,a.task_id,a.page_number,q.reason_kind'''
+                allowed_paths={'post.uri','post.cid','post.author.did','post.record','post.record.createdAt',
+                               'post.indexedAt','post.author','other'}
+                for row in conn.execute(sql):
+                    value=dict(row)
+                    if value.get('field_path') not in allowed_paths:
+                        value['field_path']='other' if value.get('field_path') is not None else None
+                    value['parse_status']='quarantined' if value.get('quarantined_records') else 'parsed'
+                    yield value
+            write('quarantine_summary',['run_id','task_id','page_id','page_number','keyword_id','q','since','until',
+                  'reason_kind','field_path','quarantined_records','raw_count','parsed_count','page_quarantined_count',
+                  'parse_status'],quarantine_rows())
+        else:
+            write('quarantine_summary',['run_id','task_id','page_id','page_number','reason_kind','field_path',
+                  'quarantined_records','parse_status','status'],iter([dict(status='unavailable_legacy_schema')]))
+
+        if schema >= 6 and 'run_events' in tables:
+            recovery_kinds={'legacy_declared_time_review_approved','same_run_recovery_preflight_approved'}
+            def recovery_rows():
+                run_ids=[row[0] for row in conn.execute('SELECT DISTINCT run_id FROM source_tasks')]
+                if not run_ids:
+                    return
+                placeholders=','.join('?' for _ in run_ids)
+                sql='SELECT * FROM run_events WHERE kind IN (?,?) AND run_id IN ('+placeholders+') ORDER BY event_id'
+                for event in conn.execute(sql,tuple(sorted(recovery_kinds))+tuple(run_ids)):
+                    try:
+                        details=json.loads(event['details_json']) if event['details_json'] else {}
+                    except (TypeError,ValueError):
+                        details={}
+                    if not isinstance(details,dict):
+                        details={}
+                    target=details.get('target') if isinstance(details.get('target'),dict) else {}
+                    task_id=details.get('task_id') or target.get('task_id')
+                    if isinstance(task_id,bool) or not isinstance(task_id,int):
+                        task_id=None
+                    if task_id is not None and not conn.execute('SELECT 1 FROM selected_tasks WHERE task_id=?',(task_id,)).fetchone():
+                        continue
+                    page_count=target.get('page_count',details.get('page_count'))
+                    if isinstance(page_count,bool) or not isinstance(page_count,int) or page_count<0:
+                        page_count=None
+                    last_page_id=details.get('last_page_id')
+                    if isinstance(last_page_id,bool) or not isinstance(last_page_id,int):
+                        last_page_id=None
+                    last_page=conn.execute('SELECT page_number FROM page_audit WHERE page_id=?',(last_page_id,)).fetchone() if last_page_id is not None else None
+                    page_sequence=[]
+                    if task_id is not None and page_count:
+                        page_query='SELECT page_number FROM page_audit WHERE task_id=?'
+                        page_args=[task_id]
+                        if 'chain_generation' in table_columns('tasks') and 'chain_generation' in table_columns('page_audit'):
+                            generation=conn.execute('SELECT chain_generation FROM tasks WHERE task_id=?',(task_id,)).fetchone()
+                            if generation:
+                                page_query+=' AND chain_generation=?';page_args.append(generation[0])
+                        page_query+=' AND page_number<=? ORDER BY page_number';page_args.append(page_count)
+                        page_sequence=[row[0] for row in conn.execute(page_query,page_args)]
+                    if last_page is None and page_sequence:
+                        last_page={'page_number':page_sequence[-1]}
+                    next_page=target.get('next_page_number')
+                    if isinstance(next_page,bool) or not isinstance(next_page,int) or next_page<1:
+                        next_page=None
+                    if next_page is None and isinstance(page_count,int) and not isinstance(page_count,bool):
+                        next_page=page_count+1
+                    expected=details.get('expected_action',target.get('expected_action'))
+                    if expected not in ('continue_saved_cursor','finish_from_committed_pages_locally'):
+                        expected='unknown'
+                    digest=details.get('evidence_digest')
+                    if not re.fullmatch(r'[0-9a-f]{64}',str(digest or '')):
+                        digest=None
+                    cursor_hash=target.get('cursor_hash')
+                    if not re.fullmatch(r'[0-9a-f]{64}',str(cursor_hash or '')):
+                        cursor_hash=None
+                    old_state=details.get('task_state',target.get('state'))
+                    allowed_states={'pending','running','partial','complete_reported','empty_reported','failed',
+                                    'paused_access','paused_manual','paused_budget','partitioned','superseded',
+                                    'incomplete','exhausted_unverified','window_deferred'}
+                    if old_state not in allowed_states:
+                        old_state='unknown'
+                    cursor_present=target.get('cursor_present')
+                    if not isinstance(cursor_present,bool):
+                        cursor_present=None
+                    yield dict(event_id=event['event_id'],run_id=event['run_id'],task_id=task_id,
+                        kind=event['kind'],recovery_at=event['created_at'],
+                        old_state=old_state,new_state='partial',
+                        verification_basis='declared_time_review' if event['kind']=='legacy_declared_time_review_approved' else 'same_run_preflight',
+                        evidence_digest=digest,page_count=page_count,
+                        last_page_number=last_page['page_number'] if last_page else None,
+                        page_sequence=json.dumps(page_sequence,separators=(',',':')),
+                        next_page_number=next_page,cursor_present=cursor_present,cursor_hash=cursor_hash,
+                        expected_action=expected,replayed=False)
+            write('recovery_audit',['event_id','run_id','task_id','kind','recovery_at','old_state','new_state',
+                  'verification_basis','evidence_digest','page_count','page_sequence','last_page_number','next_page_number',
+                  'cursor_present','cursor_hash','expected_action','replayed'],recovery_rows())
+        else:
+            write('recovery_audit',['event_id','run_id','task_id','kind','recovery_at','old_state','new_state',
+                  'verification_basis','evidence_digest','page_count','page_sequence','cursor_present','cursor_hash','expected_action',
+                  'replayed','status'],iter([dict(status='unavailable_legacy_schema')]))
         for table,base in [('page_audit','page_audit'),('errors','errors'),('runs','run_summary'),('request_metrics','request_metrics')]:
             if table not in tables:
                 write(base,['run_id','status'],iter([dict(run_id=run_id,status='unavailable_legacy_schema')]))
@@ -282,7 +561,8 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
                     if ls>=le:
                         continue
                     edges.append((ls,le))
-                    if leaf['state'] in ('complete_reported','empty_reported') and leaf['hits_first'] is not None and leaf['hits_first']<=ceiling and leaf['hits_first']<saturation:
+                    if (leaf['hits_first'] is not None and leaf['hits_first']<=ceiling and
+                            leaf['hits_first']<saturation and strict_report_verified(leaf['task_id'])):
                         verified+=(le-ls).total_seconds()
                 contiguous=bool(edges) and edges[0][0]==ds and edges[-1][1]==de and all(a[1]==b[0] for a,b in zip(edges,edges[1:]))
                 duration=(de-ds).total_seconds()
@@ -300,15 +580,65 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
         if long_stream:
             long_stream.close();long_stream=None
             checksum('long_values.jsonl',long_count,['id','dataset','row','column','value'])
+        selected_run_ids=[row[0] for row in conn.execute('SELECT DISTINCT run_id FROM source_tasks ORDER BY run_id')]
+        metric_columns=table_columns('request_metrics')
+        def total_metric(column,available_since):
+            if column not in metric_columns or not selected_run_ids or schema < available_since:
+                return None
+            placeholders=','.join('?' for _ in selected_run_ids)
+            values=conn.execute('SELECT run_id,'+column+' FROM request_metrics WHERE run_id IN ('+placeholders+')',selected_run_ids).fetchall()
+            by_run={row['run_id']:row[column] for row in values}
+            if any(run not in by_run or by_run[run] is None for run in selected_run_ids):
+                return None
+            return sum(by_run[run] for run in selected_run_ids)
+        counter_sources={
+            'logical_search_attempts':('logical_search_calls',6,'v6每个已登记搜索尝试；包含重试尝试。'),
+            'probe_attempts':('probe_search_calls',6,'v6探测搜索尝试。'),
+            'pagination_attempts':('pagination_search_calls',6,'v6后续页搜索尝试。'),
+            'actual_http_attempts':('http_calls',3,'NetworkGate观测到的HTTP请求发送；含认证/刷新及传输重试。'),
+            'http_non_success':('failed_calls',3,'收到HTTP错误状态的响应数；不含无响应传输失败。'),
+            'response_decode_failures':('response_decode_failures',6,'响应解码失败；旧版不可回填。'),
+            'sdk_validation_failures':('sdk_validation_failures',6,'SDK模型校验失败；旧版不可回填。'),
+            'application_parse_failures':('application_parse_failures',6,'应用层响应解析失败；NULL保持未知。'),
+            'quarantined_records':('quarantined_records',6,'隔离记录数。'),
+            'committed_pages':('committed_pages',6,'成功原子提交的页面数。'),
+            'replayed_requests':('replayed_requests',6,'因重放而重复发送的请求数；NULL保持未知。'),
+            'login_attempts':('login_calls',3,'观测到的登录HTTP请求数。'),
+            'refresh_attempts':('refresh_calls',3,'观测到的会话刷新HTTP请求数。'),
+            'rate_limit_events':('rate_limit_events',6,'429/临时等待事件数。'),
+            'retry_attempts':('retry_attempts',6,'已记录的有限重试数。'),
+            'waiting_seconds':('waiting_seconds',6,'等待秒数；NULL保持未知。'),
+        }
+        counters={name:{'value':total_metric(column,available_since),'source_column':column,
+                        'available_since_schema':available_since,'meaning':meaning}
+                  for name,(column,available_since,meaning) in counter_sources.items()}
+        counters['transport_failures']={'value':None,'source_column':None,'available_since_schema':None,
+                                        'meaning':'没有独立可靠计数；不从错误总数推算。'}
+        legacy_unknown={name:None for name,(column,available_since,_) in counter_sources.items()
+                        if available_since==6 and schema<6}
+        partial=False
+        for task in conn.execute('SELECT task_id,state FROM selected_tasks'):
+            if task['state'] in ('partitioned','superseded'):
+                continue
+            if not strict_report_verified(task['task_id']):
+                partial=True
+                break
         manifest=dict(kind='research_export',snapshot_at_utc=snapshot_at,schema_version=schema,
                       filters=dict(run_id=run_id,keywords=keywords,start=start,end=end,valid_only=valid_only,text_only=text_only),
-                      files=files,keyword_file_map=keyword_map,partial=bool(conn.execute("SELECT 1 FROM selected_tasks WHERE state NOT IN ('complete_reported','empty_reported','superseded','partitioned') LIMIT 1").fetchone()),
+                      files=files,keyword_file_map=keyword_map,partial=partial,
                       null='空字段为NULL；0保持0；CSV空字符串与NULL需结合JSON/质量判断',time='声明时间，半开区间[start,end)；内容为最新观测，来源/有效性按所选run',
                       validity_source='post_run_quality' if 'post_run_quality' in tables else 'legacy_latest_post_quality',
                       audit_scope='与日期过滤相交的任务保留原始窗口；daily_coverage按过滤边界裁剪；请求计数为所选run整体计数',
                       formula_protection='CSV危险前缀可逆添加一个单引号；XLSX所有文本强制字符串' if excel_safe else 'CSV原文无公式防护；XLSX文本仍强制字符串',
                       long_values='XLSX超长或XML不可表示字符的单元格用编号引用完整long_values.jsonl；CSV保留完整正文',
-                      coverage_warning='正常分页不是平台全量保证；主题相关性默认未审核；缺失窗口不补零')
+                      coverage_warning='正常分页不是平台全量保证；主题相关性默认未审核；缺失窗口不补零',
+                      export_schema_version=6,
+                      new_audit_files_since_v6=['window_quality','recovery_audit','request_attempts','access_waits','quarantine_summary'],
+                      cursor_redaction=dict(raw_cursor_exported=False,legacy_column='slice_coverage.cursor',
+                          redacted_value='[REDACTED]',presence_column='cursor_present',hash_column='cursor_hash',hash_algorithm='SHA-256'),
+                      request_counters=counters,legacy_unknown_counts=legacy_unknown,
+                      counter_scope='所选来源运行的整次运行计数；不按关键词或日期拆分；NULL表示历史或埋点无法核验，不表示0。',
+                      prior_exports='本次仅创建新的独立输出目录，不覆写或删除此前导出；分享前检查历史副本。')
         for filename in ('export_manifest.json','manifest.json'):
             (temporary/filename).write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
         conn.rollback()
