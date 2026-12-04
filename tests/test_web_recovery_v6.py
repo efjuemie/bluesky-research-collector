@@ -106,4 +106,4 @@ def test_failed_unknown_run_is_not_started_when_local_preflight_fails(web):
     response=client.post('/api/projects/'+project['id']+'/start',
                          json={'authorization':True,'confirmation':preview['confirmation'],'run_id':run},headers=headers)
     assert response.status_code==409
-    assert 'search_http_200_error_not_verified' in response.text
+    assert 'failed_unknown_task_attempt_not_verified' in response.text

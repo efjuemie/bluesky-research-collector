@@ -68,7 +68,7 @@ def test_five_local_failed_windows_trip_circuit(tmp_path):
         assert [states[q] for q in keywords]==['window_deferred']*5+['pending']
 
 
-def test_successful_probe_windows_reset_consecutive_failure_streak(tmp_path):
+def test_successful_probe_windows_reset_streak_before_tail_review(tmp_path):
     keywords=['bad-1','good-1','bad-2','good-2','bad-3','good-3']
     diagnostic={'stage':'search','safe_error_kind':'malformed_response','http_status':200,
                 'request_category':'search','request_path':'/xrpc/app.bsky.feed.searchPosts'}
@@ -84,9 +84,67 @@ def test_successful_probe_windows_reset_consecutive_failure_streak(tmp_path):
         result=run_collection(store,API(),run)
         states={row['q']:row['state'] for row in store.conn.execute('SELECT q,state FROM tasks WHERE run_id=?',(run,))}
         assert result['state']=='finished_with_unresolved_windows'
-        assert result['reason']=='其余计划已处理；未完成窗口保留待复核'
-        assert calls==['bad-1','bad-1','good-1','bad-2','bad-2','good-2','bad-3','bad-3','good-3']
+        assert result['reason']=='consecutive_structure_failures'
+        assert calls[:9]==['bad-1','bad-1','good-1','bad-2','bad-2','good-2','bad-3','bad-3','good-3']
+        assert calls[9:]==['bad-1','bad-2','bad-3']
         assert [states[q] for q in keywords]==['window_deferred','empty_reported']*3
+        assert store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='deferred_tail_review_started'",(run,)).fetchone()[0]==3
+        assert [row[0] for row in store.conn.execute("SELECT MAX(attempt_number) FROM request_attempts WHERE task_id IN (SELECT task_id FROM tasks WHERE run_id=? AND q LIKE 'bad-%') GROUP BY task_id ORDER BY task_id",(run,))]==[3,3,3]
+
+
+def test_single_structure_window_gets_one_bounded_tail_retry_then_stays_deferred(tmp_path):
+    with Store(tmp_path/'tail.sqlite') as store:
+        run=initialize_run(store,{'start_date':'2026-11-04','end_date':'2026-11-04','keywords':['local-bad']})
+        calls=[]
+        diagnostic={'stage':'search','safe_error_kind':'malformed_response','http_status':200,
+                    'request_category':'search','request_path':'/xrpc/app.bsky.feed.searchPosts'}
+        class API:
+            def search(self,params):
+                calls.append(params['q'])
+                raise CollectorError('malformed_response',diagnostic)
+        result=run_collection(store,API(),run)
+        task=store.conn.execute('SELECT task_id,state FROM tasks WHERE run_id=?',(run,)).fetchone()
+        attempts=store.conn.execute('SELECT attempt_number,error_kind FROM request_attempts WHERE task_id=? ORDER BY attempt_number',(task['task_id'],)).fetchall()
+        assert result['state']=='finished_with_unresolved_windows'
+        assert task['state']=='window_deferred'
+        assert calls==['local-bad','local-bad','local-bad']
+        assert [(row['attempt_number'],row['error_kind']) for row in attempts]==[(1,'malformed_response'),(2,'malformed_response'),(3,'malformed_response')]
+        assert store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='deferred_tail_review_started'",(run,)).fetchone()[0]==1
+
+
+def test_exhausted_tail_review_does_not_count_old_failure_again(tmp_path):
+    with Store(tmp_path/'tail-budget.sqlite') as store:
+        run=initialize_run(store,{'start_date':'2026-11-04','end_date':'2026-11-04',
+                                  'keywords':['bad-a','bad-b','exhausted']})
+        tasks={row['q']:row['task_id'] for row in store.conn.execute('SELECT q,task_id FROM tasks WHERE run_id=?',(run,))}
+        for query in ('bad-a','bad-b','exhausted'):
+            store.set_state(tasks[query],'window_deferred','malformed_response')
+        with store.conn:
+            for query in ('bad-a','bad-b'):
+                store.conn.execute("INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)",
+                    (run,'window_deferred','2026-11-04T06:00:00Z',json.dumps({'task_id':tasks[query],'reason':'malformed_response','category':'structure'})))
+                store.conn.execute("INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)",
+                    (run,'deferred_tail_review_started','2026-11-04T06:01:00Z',json.dumps({'task_id':tasks[query]})))
+            for number in range(1,4):
+                attempt_id='old-attempt-%d'%number
+                store.begin_attempt(tasks['exhausted'],attempt_id)
+                store.update_attempt(attempt_id,'failed',error_kind='malformed_response',
+                    disposition='window_deferred',http_status=200,response_bytes=32,
+                    http_attempt_count=1,exception_class='ValidationError',content_type_class='json')
+        class API:
+            calls=0
+            def search(self,params):
+                self.calls+=1
+                raise AssertionError('exhausted tail must not issue a new request')
+        api=API()
+        result=run_collection(store,api,run)
+        assert result['state']=='finished_with_unresolved_windows'
+        assert result['reason']=='其余计划已处理；未完成窗口保留待复核'
+        assert api.calls==0
+        assert store.conn.execute("SELECT COUNT(*) FROM request_attempts WHERE task_id=?",(tasks['exhausted'],)).fetchone()[0]==3
+        assert store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='window_deferred'",(run,)).fetchone()[0]==2
+        skipped=store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='deferred_tail_review_skipped_budget'",(run,)).fetchone()[0]
+        assert skipped==1
 
 
 class FakeClock:

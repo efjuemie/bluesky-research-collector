@@ -4,7 +4,7 @@ import time
 
 from .parser import parse_time
 from .planner import normalize_config, preview_plan, split_window, positive, research_phase
-from .storage import now
+from .storage import cursor_hash, now
 from .worker import DEFAULT_RUN_POLICY, collect_task, normalize_run_policy
 
 VERIFIED = {'complete_reported', 'empty_reported'}
@@ -13,6 +13,7 @@ LOCAL_FAILURES = {'invalid_cursor','invalid_parameters_400','malformed_response'
                   'search_attempt_limit_requires_review','timeout','network','temporary_server','server_retry_wait'}
 STRUCTURE_FAILURES = {'malformed_response','malformed_posts','malformed_hits_total','malformed_post',
                       'sdk_validation_error','response_decode_error'}
+TAIL_REVIEW_FAILURES = STRUCTURE_FAILURES | {'timeout','network','temporary_server','server_retry_wait'}
 NORMAL_DENSITY_REASONS = {None,'probe_ready','interrupted',
                          'max_search_requests','max_runtime_minutes','max_unique_posts',
                          'saturation_pending','resumed_after_access_review','resumed_declared_time_review'}
@@ -174,6 +175,14 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
     policy=normalize_run_policy(control['policy_json'])
     from .recovery import approved_run_recovery
     recovery_task_id=approved_run_recovery(store,run_id)
+    tail_reviewed=set()
+    for row in store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='deferred_tail_review_started'",(run_id,)):
+        try:
+            task_id=json.loads(row['details_json'] or '{}').get('task_id')
+        except (TypeError,ValueError):
+            task_id=None
+        if isinstance(task_id,int) and not isinstance(task_id,bool):
+            tail_reviewed.add(str(task_id))
     started, base_active = clock(), control['active_seconds']
     prior_counters = dict(http=0,login=0,refresh=0,failed=0)
     last_emitted = [None]
@@ -248,6 +257,14 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
             else:
                 structure_open=False
         return local,structure
+    def page_attempt_count(task):
+        return store.conn.execute('''SELECT COUNT(*) FROM request_attempts
+            WHERE run_id=? AND task_id=? AND chain_generation=? AND page_number=?''',
+            (run_id,task['task_id'],task.get('chain_generation',0),task['page_count']+1)).fetchone()[0]
+    def tail_budget_skipped(task, reason):
+        store.set_state(task['task_id'],'window_deferred',reason)
+        event('deferred_tail_review_skipped_budget',task['task_id'],reason,'budget')
+        checkpoint()
     def defer_local(task_id, reason):
         category='structure' if reason in STRUCTURE_FAILURES else 'local'
         store.set_state(task_id,'window_deferred',reason)
@@ -341,9 +358,24 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
             if task is None:
                 task = next((t for t in leaves if needs_work(t)), None)
             if task is None:
-                if leaves and all(t['execution_state']=='cursor_exhausted' for t in leaves):
-                    return finish('completed_with_quality_warnings','窗口游标已耗尽；报告差异或质量警告需复核')
-                return finish('finished_with_unresolved_windows','其余计划已处理；未完成窗口保留待复核')
+                tail_task=next((t for t in leaves if t['state']=='window_deferred' and
+                                t['reason'] in TAIL_REVIEW_FAILURES and str(t['task_id']) not in tail_reviewed),None)
+                if tail_task is not None:
+                    tail_reviewed.add(str(tail_task['task_id']))
+                    details={'task_id':tail_task['task_id'],'reason':tail_task['reason'],
+                             'chain_generation':tail_task.get('chain_generation',0),
+                             'page_number':tail_task['page_count']+1,
+                             'cursor_hash':cursor_hash(tail_task.get('cursor'))}
+                    with store.conn:
+                        store.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                            (run_id,'deferred_tail_review_started',now(),json.dumps(details,sort_keys=True)))
+                    checkpoint()
+                    task=tail_task
+                else:
+                    if leaves and all(t['execution_state']=='cursor_exhausted' for t in leaves):
+                        return finish('completed_with_quality_warnings','窗口游标已耗尽；报告差异或质量警告需复核')
+                    return finish('finished_with_unresolved_windows','其余计划已处理；未完成窗口保留待复核')
+            tail_review=(task['state']=='window_deferred' or str(task['task_id']) in tail_reviewed)
             if task['state'] == 'failed':
                 return finish('failed', task['reason'])
             if task['state'] == 'paused_access':
@@ -359,12 +391,16 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                     checkpoint()
                     continue
             if task['page_count'] == 0:
+                attempts_before=page_attempt_count(task)
                 collect_task(store, api, task['task_id'], plan['study_start'], plan['study_end'],
                              timezone=config['timezone'], page_size=config['page_size'], should_stop=stopped,
                              max_pages=1, on_page=checkpoint, gate_should_stop=gate_stopped,policy=policy)
                 task = dict(store.task(task['task_id']), **{k: task[k] for k in ('depth','local_date','parent_task_id','initial_minutes')})
             if task['state'] in ('failed','paused_access'):
                 if task['state'] == 'failed' and task['reason'] in LOCAL_FAILURES:
+                    if tail_review and page_attempt_count(task)==attempts_before:
+                        tail_budget_skipped(task,task['reason'])
+                        continue
                     circuit=defer_local(task['task_id'],task['reason'])
                     checkpoint()
                     if circuit:
@@ -407,6 +443,7 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                 checkpoint()
                 continue
             if task['state'] not in VERIFIED:
+                attempts_before=page_attempt_count(task)
                 result = collect_task(store, api, task['task_id'], plan['study_start'], plan['study_end'],
                                       timezone=config['timezone'], page_size=config['page_size'],
                                       should_stop=stopped, on_page=checkpoint, gate_should_stop=gate_stopped,policy=policy)
@@ -421,6 +458,16 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                             return finish(waited,'user_requested' if waited=='paused_manual' else budget_reason())
                         return finish('paused_access',result['reason'])
                     if result['state'] == 'failed' and result['reason'] in LOCAL_FAILURES:
+                        if tail_review:
+                            if page_attempt_count(task)==attempts_before:
+                                tail_budget_skipped(task,result['reason'])
+                                continue
+                            circuit=defer_local(task['task_id'],result['reason'])
+                            event('deferred_tail_review_finished',task['task_id'],result['reason'],'failed_new_attempt')
+                            checkpoint()
+                            if circuit:
+                                return finish('finished_with_unresolved_windows',circuit)
+                            continue
                         circuit=defer_local(task['task_id'],result['reason'])
                         checkpoint()
                         if circuit:

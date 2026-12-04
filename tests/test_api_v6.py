@@ -74,6 +74,9 @@ def test_validation_error_falls_back_to_same_http200_response_without_replay(tmp
         assert diagnostic['http_status'] == 200
         assert diagnostic['response_bytes'] > 0
         assert diagnostic['exception_class'] == 'ValidationError'
+        assert diagnostic['phase'] == 'sdk_decode'
+        assert diagnostic['search_http_attempt_count'] == 1
+        assert diagnostic['refresh_http_attempt_count'] == 0
         assert 'synthetic-cursor-secret' not in json.dumps(diagnostic)
         assert 'synthetic-password' not in json.dumps(diagnostic)
     finally:
@@ -93,6 +96,8 @@ def test_sdk_fallback_validates_envelope_before_return(tmp_path, monkeypatch, bo
         assert captured.value.kind == kind
         assert len([path for path in calls if path.endswith('searchPosts')]) == 1
         assert captured.value.diagnostic['field_path'] in ('posts', 'cursor', 'hitsTotal')
+        assert captured.value.diagnostic['phase'] == 'envelope_validation'
+        assert captured.value.diagnostic['search_http_attempt_count'] == 1
     finally:
         api.close()
 
@@ -127,6 +132,9 @@ def test_http200_invalid_json_is_safely_classified(tmp_path, monkeypatch, conten
 
 def test_unknown_program_exception_does_not_trigger_response_fallback(tmp_path, monkeypatch):
     api, calls = _api(monkeypatch, tmp_path / 'private', {'posts': [], 'hitsTotal': 0})
+    assert api.search({'q': 'fixture', 'limit': 100})['posts'] == []
+    api.guard.last_headers = {'retry-after':'999'}
+    api.guard.last_response_bytes = 123
     def fail(_params):
         raise KeyError('synthetic-secret-program-error')
     monkeypatch.setattr(api.client.app.bsky.feed, 'search_posts', fail)
@@ -135,9 +143,51 @@ def test_unknown_program_exception_does_not_trigger_response_fallback(tmp_path, 
             api.search({'q': 'fixture', 'limit': 100})
         assert captured.value.kind == 'malformed_or_unknown_response'
         assert captured.value.diagnostic['exception_class'] == 'KeyError'
+        assert captured.value.diagnostic['phase'] == 'sdk_call'
+        assert captured.value.diagnostic['http_status'] is None
+        assert captured.value.diagnostic['search_http_attempt_count'] == 0
+        assert captured.value.diagnostic['refresh_http_attempt_count'] == 0
+        assert captured.value.diagnostic['request_category'] is None
+        assert api.guard.last_headers == {}
+        assert api.guard.last_response_bytes == 0
+        assert api.guard.last_request is None
         assert 'synthetic-secret-program-error' not in json.dumps(captured.value.diagnostic)
-        assert not [path for path in calls if path.endswith('searchPosts')]
+        assert len([path for path in calls if path.endswith('searchPosts')]) == 1
         assert api.last_search_diagnostic is None
+    finally:
+        api.close()
+
+
+def test_invalid_search_params_fail_at_params_prepare_without_http(tmp_path, monkeypatch):
+    api, calls = _api(monkeypatch, tmp_path / 'private-params', {'posts': [], 'hitsTotal': 0})
+    try:
+        with pytest.raises(CollectorError) as captured:
+            api.search(None)
+        assert captured.value.diagnostic['phase'] == 'params_prepare'
+        assert captured.value.diagnostic['search_http_attempt_count'] == 0
+        assert captured.value.diagnostic['refresh_http_attempt_count'] == 0
+        assert captured.value.diagnostic['request_category'] is None
+        assert not [path for path in calls if path.endswith('searchPosts')]
+    finally:
+        api.close()
+
+
+def test_observed_search_and_refresh_http_counts_are_separate(tmp_path, monkeypatch):
+    api, _calls = _api(monkeypatch, tmp_path / 'private', {'posts': [], 'hitsTotal': 0})
+    try:
+        api.guard.start_search_attempt()
+        refresh = httpx.Request('POST', 'https://bsky.social/xrpc/com.atproto.server.refreshSession', json={})
+        api.guard.before(refresh)
+        api.guard.after(httpx.Response(200, json={}, request=refresh))
+        search = httpx.Request('POST', 'https://api.bsky.app/xrpc/app.bsky.feed.searchPosts', json={})
+        api.guard.before(search)
+        api.guard.after(httpx.Response(200, json={'posts': [], 'hitsTotal': 0}, request=search))
+        diagnostic = api.safe_error(RuntimeError('synthetic'), 'search').diagnostic
+        assert diagnostic['phase'] == 'http_response'
+        assert diagnostic['search_http_attempt_count'] == 1
+        assert diagnostic['refresh_http_attempt_count'] == 1
+        assert diagnostic['login_http_attempt_count'] == 0
+        assert diagnostic['http_attempt_count'] == 1
     finally:
         api.close()
 

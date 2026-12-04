@@ -85,16 +85,36 @@ def exception_details(exc):
     class_name = type(exc).__name__
     if not re.fullmatch(r'[A-Za-z0-9_]{1,80}', class_name):
         class_name = 'Exception'
+    chain=[]
+    seen=set()
+    current=exc
+    while isinstance(current,BaseException) and id(current) not in seen and len(chain)<6:
+        seen.add(id(current))
+        name=type(current).__name__
+        chain.append(name if re.fullmatch(r'[A-Za-z0-9_]{1,80}',name) else 'Exception')
+        current=getattr(current,'__cause__',None) or getattr(current,'__context__',None)
+    frames=[]
+    tb=exc.__traceback__
+    while tb is not None and len(frames)<8:
+        frame=tb.tb_frame
+        module=frame.f_globals.get('__name__','')
+        function=frame.f_code.co_name
+        if isinstance(module,str) and re.fullmatch(r'[A-Za-z0-9_.]{1,100}',module) and isinstance(function,str) and re.fullmatch(r'[A-Za-z0-9_]{1,80}',function):
+            frames.append({'module':module,'function':function,'line':tb.tb_lineno})
+        tb=tb.tb_next
     return dict(exception_class=class_name, sdk_version=_package_version('atproto'),
                 pydantic_version=_package_version('pydantic'),
                 field_path=_safe_field_path(first.get('loc')),
-                error_type=error_type)
+                error_type=error_type,exception_chain=chain,frames=frames)
 
 
 def safe_diagnostic(kind, stage='local', status=None, code=None, request=None, until=None,
                     exception_class=None, sdk_version=None, pydantic_version=None,
                     field_path=None, error_type=None, content_type_class=None,
-                    response_bytes=None, http_attempt_count=None, disposition=None):
+                    response_bytes=None, http_attempt_count=None, disposition=None,
+                    exception_chain=None, frames=None, phase=None,
+                    search_http_attempt_count=None, refresh_http_attempt_count=None,
+                    login_http_attempt_count=None):
     result = dict(stage=stage, safe_error_kind=kind, http_status=status,
                   official_error_code=code if isinstance(code, str) and code in OFFICIAL_CODES else None,
                   request_category=None, request_host=None, request_path=None,
@@ -112,6 +132,20 @@ def safe_diagnostic(kind, stage='local', status=None, code=None, request=None, u
     result['field_path'] = field_path if field_path in SAFE_FIELD_PATHS else None
     if isinstance(error_type, str) and re.fullmatch(r'[A-Za-z0-9_]{1,80}', error_type):
         result['error_type'] = error_type
+    if isinstance(exception_chain,(list,tuple)):
+        result['exception_chain']=[name for name in exception_chain[:6]
+                                   if isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9_]{1,80}',name)]
+    if isinstance(frames,(list,tuple)):
+        safe_frames=[]
+        for frame in frames[:8]:
+            if not isinstance(frame,dict):
+                continue
+            module,function,line=frame.get('module'),frame.get('function'),frame.get('line')
+            if (isinstance(module,str) and re.fullmatch(r'[A-Za-z0-9_.]{1,100}',module) and
+                    isinstance(function,str) and re.fullmatch(r'[A-Za-z0-9_]{1,80}',function) and
+                    isinstance(line,int) and not isinstance(line,bool) and line>0):
+                safe_frames.append({'module':module,'function':function,'line':line})
+        result['frames']=safe_frames
     if content_type_class in ('json','text','html','other','missing','unknown'):
         result['content_type_class'] = content_type_class
     for key, value in (('response_bytes', response_bytes), ('http_attempt_count', http_attempt_count)):
@@ -119,6 +153,14 @@ def safe_diagnostic(kind, stage='local', status=None, code=None, request=None, u
             result[key] = value
     if disposition in ('fallback_recovered', 'manual_review', 'recovery_pending'):
         result['disposition'] = disposition
+    if phase in ('params_prepare','sdk_call','sdk_decode','envelope_validation',
+                 'http_before','http_response','unknown'):
+        result['phase'] = phase
+    for key, value in (('search_http_attempt_count',search_http_attempt_count),
+                       ('refresh_http_attempt_count',refresh_http_attempt_count),
+                       ('login_http_attempt_count',login_http_attempt_count)):
+        if isinstance(value,int) and not isinstance(value,bool) and value >= 0:
+            result[key] = value
     return result
 
 

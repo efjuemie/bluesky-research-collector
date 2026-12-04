@@ -2,6 +2,7 @@ import time
 import json
 
 from collector.api import CollectorError
+from collector.diagnostics import safe_diagnostic
 from collector.scheduler import initialize_run
 from collector.storage import Store
 from collector.worker import collect_task
@@ -67,6 +68,30 @@ def test_attempt_exists_before_request_and_commits_with_quarantine(tmp_path):
         assert (attempt['outcome'],attempt['committed_page_id'],attempt['http_status'],attempt['http_attempt_count'])==('committed',page['page_id'],200,1)
         assert store.conn.execute('SELECT COUNT(*) FROM post_hits WHERE task_id=?',(task,)).fetchone()[0]==1
         assert store.conn.execute('SELECT COUNT(*) FROM quarantine_records WHERE page_id=?',(page['page_id'],)).fetchone()[0]==1
+
+
+def test_api_exception_diagnostic_survives_worker_wrapper_and_storage(tmp_path):
+    diagnostic=safe_diagnostic('malformed_or_unknown_response','search',request={
+        'request_category':'search','request_host':'api.bsky.app',
+        'request_path':'/xrpc/app.bsky.feed.searchPosts'},response_bytes=0,
+        http_attempt_count=0,phase='sdk_call',search_http_attempt_count=0,
+        refresh_http_attempt_count=0,exception_class='ValueError',
+        exception_chain=['ValueError'],frames=[{'module':'atproto_client.request',
+        'function':'_parse_response','line':17}])
+    with Store(tmp_path/'diagnostic.sqlite') as store:
+        run,task=make_task(store)
+        api=API(CollectorError('malformed_or_unknown_response',diagnostic))
+        result=collect_task(store,api,task,START,END,sleep=lambda _:None)
+        assert result['state']=='failed'
+        error=store.conn.execute('''SELECT d.diagnostic_json FROM error_details d
+            JOIN errors e USING(error_id) WHERE e.run_id=? ORDER BY e.error_id DESC LIMIT 1''',(run,)).fetchone()
+        saved=json.loads(error[0])
+        attempt=store.conn.execute('SELECT exception_class,http_attempt_count FROM request_attempts WHERE task_id=? ORDER BY started_at DESC LIMIT 1',(task,)).fetchone()
+        assert saved['exception_class']=='ValueError'
+        assert saved['exception_chain']==['ValueError']
+        assert saved['phase']=='sdk_call'
+        assert saved['search_http_attempt_count']==0
+        assert tuple(attempt)==('ValueError',0)
         assert store.conn.execute('SELECT COUNT(*) FROM request_metrics WHERE run_id=?',(run,)).fetchone()[0]==1
 
 

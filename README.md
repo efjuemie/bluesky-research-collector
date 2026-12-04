@@ -1,6 +1,6 @@
 # Bluesky 官方 API 研究采集器
 
-**当前版本：v0.2.2（原运行继续与分页恢复）** · [版本说明与验收报告](docs/v0.2.2_recovery_and_continuous_run.md)
+**当前版本：v0.2.3（恢复许可与诊断修复）** · [修复报告](docs/v0.2.3_recovery_fix.md) · [继续原运行指南](docs/v0.2.3_user_guide_zh.md)
 
 中文本地研究应用：独立项目、多关键词、自然日与自适应计划、SQLite页事务、暂停恢复、实时覆盖审计、CSV/XLSX导出。仅监听 `127.0.0.1`，使用免费官方认证API；没有云服务、前端构建或外部CDN。
 

@@ -11,6 +11,7 @@ import pytest
 from collector.api import BlueskyAPI, CollectorError, NetworkGate, error_kind, retry_deadline
 from collector.auth import (FileLock, atomic_json, credential_status, normalize_handle,
                             read_private, save_credentials, validate_and_save_credentials)
+from collector.diagnostics import exception_details
 
 
 def token():
@@ -180,6 +181,23 @@ def test_network_error_categories():
     assert error_kind(socket.gaierror())=='dns'
     assert error_kind(ssl.SSLError())=='tls'
     assert error_kind(httpx.ProxyError('synthetic'))=='proxy'
+
+
+def test_wrapped_security_causes_keep_safe_category_and_diagnostics():
+    request=httpx.Request('GET','https://example.invalid')
+    response=httpx.Response(403,request=request)
+    cause=httpx.HTTPStatusError('synthetic private detail',request=request,response=response)
+    try:
+        raise ValueError('synthetic secret detail') from cause
+    except ValueError as exc:
+        assert error_kind(exc)=='access_denied_403'
+        details=exception_details(exc)
+    encoded=json.dumps(details)
+    assert details['exception_chain']==['ValueError','HTTPStatusError']
+    assert len(details['frames'])<=8
+    assert all(set(frame)=={'module','function','line'} for frame in details['frames'])
+    assert 'synthetic private detail' not in encoded
+    assert 'synthetic secret detail' not in encoded
 
 
 def test_offline_diagnose_never_reads_secret_files(tmp_path,monkeypatch):

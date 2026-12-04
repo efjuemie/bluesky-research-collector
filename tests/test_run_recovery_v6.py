@@ -2,20 +2,23 @@ import hashlib
 import json
 from collections import Counter
 from datetime import datetime
+from uuid import uuid4
 
 import pytest
 
 from collector.parser import normalize_post
-from collector.recovery import approved_run_recovery,inspect_run_recovery,prepare_run_recovery
+from collector.recovery import _run_recovery_evidence_digest,approved_run_recovery,inspect_run_recovery,prepare_run_recovery
 from collector.scheduler import initialize_run,run_collection
 from collector.storage import Store,cursor_hash
+from collector.worker import collect_task
 
 
 START='2026-11-04T04:00:00Z'
 END='2026-11-04T05:00:00Z'
-ERROR_DIAGNOSTIC={'stage':'search','safe_error_kind':'malformed_or_unknown_response','http_status':200,
+ERROR_DIAGNOSTIC={'stage':'search','safe_error_kind':'malformed_or_unknown_response','http_status':None,
                   'request_category':'search','request_host':'api.bsky.app',
-                  'request_path':'/xrpc/app.bsky.feed.searchPosts'}
+                  'request_path':'/xrpc/app.bsky.feed.searchPosts','exception_class':'ValueError',
+                  'response_bytes':0,'http_attempt_count':0}
 
 
 def _post(index):
@@ -25,7 +28,16 @@ def _post(index):
             'indexedAt':'2026-11-04T04:31:00Z'}
 
 
-def make_recoverable_run(store,pages=20,cursor=True,hits_total=21,extra_keywords=()):
+def _record_unobserved_value_error(store,task):
+    attempt_id=uuid4().hex
+    store.begin_attempt(task,attempt_id)
+    store.update_attempt(attempt_id,'failed',error_kind='malformed_or_unknown_response',
+                         disposition='global_pause',exception_class='ValueError',
+                         response_bytes=0,http_attempt_count=0)
+    return attempt_id
+
+
+def make_recoverable_run(store,pages=20,cursor=True,hits_total=21,extra_keywords=(),source='unknown_zero'):
     run=initialize_run(store,{'start_date':'2026-11-04','end_date':'2026-11-04','keywords':['fixture',*extra_keywords],
                               'max_search_requests':100,'max_runtime_minutes':30})
     task=store.conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND q='fixture'",(run,)).fetchone()[0]
@@ -39,12 +51,24 @@ def make_recoverable_run(store,pages=20,cursor=True,hits_total=21,extra_keywords
         saved_cursor=next_cursor
     if cursor and saved_cursor is None:
         raise AssertionError('test fixture must have a saved cursor')
+    if source=='unknown_zero':
+        attempt_id=_record_unobserved_value_error(store,task)
+        error_kind='malformed_or_unknown_response'
+        diagnostic=ERROR_DIAGNOSTIC
+    elif source=='legacy_http200':
+        attempt_id=None
+        error_kind='malformed_or_unknown_response'
+        diagnostic={'stage':'search','safe_error_kind':'malformed_or_unknown_response','http_status':200,
+                    'request_category':'search','request_host':'api.bsky.app',
+                    'request_path':'/xrpc/app.bsky.feed.searchPosts'}
+    else:
+        raise ValueError('unknown recovery source fixture')
     store.set_state(task,'failed','malformed_or_unknown_response')
     with store.conn:
         store.conn.execute("UPDATE runs SET state='failed',reason='malformed_or_unknown_response',search_requests=? WHERE run_id=?",(pages+1,run))
         store.conn.execute('UPDATE request_metrics SET logical_search_calls=?,probe_search_calls=1,pagination_search_calls=? WHERE run_id=?',
                            (pages+1,pages,run))
-    store.record_error(run,task,'malformed_or_unknown_response',ERROR_DIAGNOSTIC)
+    store.record_error(run,task,error_kind,diagnostic,attempt_id=attempt_id)
     return run,task,saved_cursor
 
 
@@ -64,13 +88,20 @@ def store(tmp_path):
         yield value
 
 
-def test_local_preflight_authorizes_same_run_page_21_and_reuses_saved_cursor(store):
-    run,task,saved_cursor=make_recoverable_run(store)
+@pytest.mark.parametrize('saved_pages',[14,20])
+@pytest.mark.parametrize('source',['unknown_zero','legacy_http200'])
+def test_local_preflight_authorizes_the_next_page_and_reuses_saved_cursor(store,saved_pages,source):
+    run,task,saved_cursor=make_recoverable_run(store,pages=saved_pages,source=source)
     report=inspect_run_recovery(store,run,access_status={})
     assert report['eligible']
     assert report['target']['task_id']==task
-    assert (report['target']['page_count'],report['target']['next_page_number'])==(20,21)
+    assert (report['target']['page_count'],report['target']['next_page_number'])==(saved_pages,saved_pages+1)
     assert report['target']['expected_action']=='continue_saved_cursor'
+    latest=store.conn.execute('SELECT attempt_id FROM errors WHERE run_id=? AND task_id=? ORDER BY error_id DESC LIMIT 1',(run,task)).fetchone()[0]
+    assert report['target']['source_attempt_id']==latest
+    assert report['target']['source_type']==('unknown_zero_value_error' if source=='unknown_zero' else 'legacy_http200')
+    assert report['target']['source_error_id']==store.conn.execute('SELECT MAX(error_id) FROM errors WHERE run_id=? AND task_id=?',(run,task)).fetchone()[0]
+    assert report['target']['chain_generation']==0
     assert saved_cursor not in json.dumps(report)
     assert approved_run_recovery(store,run) is None
 
@@ -79,14 +110,92 @@ def test_local_preflight_authorizes_same_run_page_21_and_reuses_saved_cursor(sto
     assert store.task(task)['reason']=='resumed_after_recovery_preflight'
     assert approved_run_recovery(store,run)==task
 
-    api=ResumeAPI({'posts':[_post(21)],'hitsTotal':21})
+    api=ResumeAPI({'posts':[_post(saved_pages+1)],'hitsTotal':21})
     result=run_collection(store,api,run)
     assert result['state']=='completed_with_quality_warnings'
     assert len(api.calls)==1
+    planned_task=store.task(task)
+    assert (api.calls[0]['q'],api.calls[0]['since'],api.calls[0]['until'])==(planned_task['q'],planned_task['since'],planned_task['until'])
     assert api.calls[0]['cursor']==saved_cursor
-    page=store.conn.execute('SELECT page_number,attempt_id FROM page_audit WHERE task_id=? ORDER BY page_number DESC LIMIT 1',(task,)).fetchone()
-    assert page['page_number']==21 and page['attempt_id']
+    page=store.conn.execute('SELECT page_number,attempt_id,input_cursor_hash,chain_generation FROM page_audit WHERE task_id=? ORDER BY page_number DESC LIMIT 1',(task,)).fetchone()
+    assert page['page_number']==saved_pages+1 and page['attempt_id']
+    assert page['input_cursor_hash']==cursor_hash(saved_cursor) and page['chain_generation']==0
+    retry=store.conn.execute('SELECT page_number,chain_generation,cursor_hash FROM request_attempts WHERE attempt_id=?',(page['attempt_id'],)).fetchone()
+    assert tuple(retry)==(saved_pages+1,0,cursor_hash(saved_cursor))
     assert store.conn.execute('SELECT committed_page_id FROM request_attempts WHERE attempt_id=?',(page['attempt_id'],)).fetchone()[0] is not None
+    consumed=store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='same_run_recovery_attempt_started'",(run,)).fetchone()
+    assert consumed and json.loads(consumed[0])['attempt_id']==page['attempt_id']
+    resolved=store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='same_run_recovery_error_resolved'",(run,)).fetchone()
+    assert resolved and json.loads(resolved[0])['error_id']==report['target']['source_error_id']
+    assert approved_run_recovery(store,run) is None
+
+
+def test_consumed_recovery_permit_blocks_scheduler_restart_before_http(store):
+    run,task,_=make_recoverable_run(store,pages=4)
+    prepare_run_recovery(store,run,confirmed=True,access_status={})
+    store.begin_attempt(task,uuid4().hex)
+    calls=[]
+    class API:
+        def search(self,params):
+            calls.append(dict(params))
+            return {'posts':[],'hitsTotal':0}
+    result=run_collection(store,API(),run)
+    assert calls==[]
+    assert result['state']=='failed'
+    assert result['reason']=='recovery_attempt_already_consumed'
+    assert store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='same_run_recovery_attempt_started'",(run,)).fetchone()[0]==1
+
+
+def test_unconsumed_permit_survives_pre_request_pause_and_scheduler_resume(store):
+    run,task,_=make_recoverable_run(store,pages=4)
+    prepare_run_recovery(store,run,confirmed=True,access_status={})
+    api=ResumeAPI({'posts':[_post(5)],'hitsTotal':21})
+    paused=collect_task(store,api,task,START,END,should_stop=lambda:True)
+    assert paused['state']=='partial' and paused['reason']=='paused_by_user'
+    assert api.calls==[]
+    assert approved_run_recovery(store,run)==task
+
+    result=run_collection(store,api,run)
+    assert len(api.calls)==1 and api.calls[0]['cursor']=='opaque-cursor-4'
+    assert result['state'] in ('completed_with_quality_warnings','finished_with_unresolved_windows')
+    attempt=store.conn.execute("SELECT attempt_id FROM request_attempts WHERE task_id=? AND page_number=5 ORDER BY attempt_number DESC LIMIT 1",(task,)).fetchone()
+    consumed=store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='same_run_recovery_attempt_started'",(run,)).fetchone()
+    assert attempt and consumed and json.loads(consumed[0])['attempt_id']==attempt['attempt_id']
+
+
+def test_pre_request_pause_then_changed_source_attempt_blocks_scheduler_resume(store):
+    run,task,_=make_recoverable_run(store,pages=4)
+    prepare_run_recovery(store,run,confirmed=True,access_status={})
+    api=ResumeAPI({'posts':[_post(5)],'hitsTotal':21})
+    paused=collect_task(store,api,task,START,END,should_stop=lambda:True)
+    assert paused['state']=='partial' and paused['reason']=='paused_by_user'
+    source=store.conn.execute('SELECT attempt_id FROM errors WHERE run_id=? AND task_id=? ORDER BY error_id DESC LIMIT 1',(run,task)).fetchone()[0]
+    store.update_attempt(source,disposition='window_deferred')
+    result=run_collection(store,api,run)
+    assert api.calls==[]
+    assert result['state']=='failed'
+    assert result['reason']=='recovery_evidence_changed'
+    assert store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='same_run_recovery_attempt_started'",(run,)).fetchone()[0]==0
+
+
+def test_second_unknown_valueerror_cannot_create_another_permit(store):
+    run,task,_=make_recoverable_run(store,pages=4)
+    prepare_run_recovery(store,run,confirmed=True,access_status={})
+    calls=[]
+    class API:
+        def search(self,params):
+            calls.append(dict(params))
+            raise ValueError('sensitive error text must not persist')
+    result=run_collection(store,API(),run)
+    assert len(calls)==1
+    assert result['state']=='failed'
+    report=inspect_run_recovery(store,run,access_status={})
+    assert not report['eligible']
+    assert 'unresolved_error_requires_review' in report['blockers']
+    with pytest.raises(ValueError):
+        prepare_run_recovery(store,run,confirmed=True,access_status={})
+    diagnostics=[json.loads(row[0]) for row in store.conn.execute('SELECT diagnostic_json FROM error_details')]
+    assert all('sensitive error text' not in json.dumps(item) for item in diagnostics)
 
 
 def test_committed_terminal_page_is_finished_locally_without_duplicate_request(store):
@@ -102,7 +211,7 @@ def test_committed_terminal_page_is_finished_locally_without_duplicate_request(s
 
 
 @pytest.mark.parametrize('mutation,blocker',[
-    ("UPDATE tasks SET cursor='tampered-cursor'",'task_saved_cursor_mismatch'),
+    ("UPDATE tasks SET cursor='tampered-cursor'",'task_cursor_does_not_match_page_chain'),
     ("UPDATE page_records SET record_json='{}' WHERE page_id=(SELECT MIN(page_id) FROM page_audit)",'page_fingerprint_does_not_match_source'),
     ("UPDATE page_audit SET input_cursor_hash='bad' WHERE page_number=4",'page_cursor_chain_mismatch'),
     ("UPDATE errors SET task_id=NULL",'run_level_error_present'),
@@ -125,9 +234,39 @@ def test_unknown_program_failure_and_access_pause_are_not_authorized(store):
                            (json.dumps({'stage':'collection','safe_error_kind':'malformed_or_unknown_response'}),))
     report=inspect_run_recovery(store,run,access_status={})
     assert not report['eligible']
-    assert 'search_http_200_error_not_verified' in report['blockers']
+    assert 'unresolved_error_requires_review' in report['blockers']
     report=inspect_run_recovery(store,run,access_status={'reason':'rate_limited_429'})
     assert 'global_access_pause_active' in report['blockers']
+
+
+@pytest.mark.parametrize('mutation',[
+    "UPDATE request_attempts SET http_attempt_count=1 WHERE outcome='failed'",
+    "UPDATE request_attempts SET response_bytes=1 WHERE outcome='failed'",
+    "UPDATE request_attempts SET page_number=14 WHERE outcome='failed'",
+    "UPDATE request_attempts SET cursor_hash='tampered' WHERE outcome='failed'",
+])
+def test_preflight_rejects_valueerror_without_matching_current_attempt(store,mutation):
+    run,task,_=make_recoverable_run(store,pages=4)
+    with store.conn:
+        store.conn.execute(mutation)
+    report=inspect_run_recovery(store,run,access_status={})
+    assert not report['eligible']
+    assert 'unresolved_error_requires_review' in report['blockers']
+
+
+def test_recovery_evidence_digest_includes_request_dispositions_and_events(store):
+    run,task,_=make_recoverable_run(store,pages=4)
+    before=_run_recovery_evidence_digest(store.conn,run)
+    with store.conn:
+        store.conn.execute("UPDATE request_attempts SET disposition='window_deferred' WHERE outcome='failed'")
+    after_attempt=_run_recovery_evidence_digest(store.conn,run)
+    assert after_attempt!=before
+    with store.conn:
+        store.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                           (run,'same_run_recovery_error_disposition','2026-11-04T06:00:00Z',
+                            json.dumps({'error_id':1,'disposition':'resolved_by_later_page_commit'})))
+    after_event=_run_recovery_evidence_digest(store.conn,run)
+    assert after_event!=after_attempt
 
 
 @pytest.mark.parametrize('mutation,blocker',[
@@ -246,6 +385,7 @@ def test_resumed_run_skips_exhausted_gap_and_continues_pending_windows(store):
         record=normalize_post(raw[0],START,END)
         cursor='opaque-legacy-%s'%index
         store.record_page(ids['legacy'],[record],cursor,21,hashlib.sha256(raw[0]['uri'].encode()).hexdigest(),raw_posts=raw)
+    legacy_attempt=_record_unobserved_value_error(store,ids['legacy'])
     store.set_state(ids['legacy'],'failed','malformed_or_unknown_response')
     for index,q in enumerate(gaps):
         raw=[_post(100+index)]
@@ -269,7 +409,7 @@ def test_resumed_run_skips_exhausted_gap_and_continues_pending_windows(store):
     with store.conn:
         store.conn.execute("UPDATE runs SET state='failed',reason='malformed_or_unknown_response',search_requests=147 WHERE run_id=?",(run,))
         store.conn.execute('UPDATE request_metrics SET logical_search_calls=147,probe_search_calls=127,pagination_search_calls=20 WHERE run_id=?',(run,))
-    store.record_error(run,ids['legacy'],'malformed_or_unknown_response',ERROR_DIAGNOSTIC)
+    store.record_error(run,ids['legacy'],'malformed_or_unknown_response',ERROR_DIAGNOSTIC,attempt_id=legacy_attempt)
     prepare_run_recovery(store,run,confirmed=True,access_status={})
     calls=[]
     class API:

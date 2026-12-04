@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import sqlite3
 import socket
 import ssl
 import time
@@ -134,6 +135,8 @@ class NetworkGate:
             isinstance(stored_deadline, (int, float)) and not isinstance(stored_deadline, bool) and
             math.isfinite(stored_deadline) else None)
         self.counters = dict(http=0,login=0,refresh=0,search=0,other=0,failed=0)
+        self.operation_http_counts = dict(search=0,refresh=0,login=0,other=0)
+        self.phase = 'unknown'
         self.last_status = None
         self.last_headers = {}
         self.last_request = None
@@ -183,8 +186,10 @@ class NetworkGate:
         self.last_headers = {}
         self.last_request = None
         self.search_http_attempt_count = 0
+        self.operation_http_counts = dict(search=0,refresh=0,login=0,other=0)
         self.last_response_bytes = 0
         self.last_content_type_class = 'missing'
+        self.phase = 'params_prepare'
 
     def take_search_response(self):
         body = self.search_response_body
@@ -320,8 +325,11 @@ class NetworkGate:
             self.search_http_attempt_count += 1
         self.counters[category] += 1
         self.last_request = dict(request_category=category,request_host=request.url.host,request_path='/xrpc/'+method if category != 'other' else 'other')
+        self.operation_http_counts[category] += 1
+        self.phase = 'http_before'
 
     def after(self, response):
+        self.phase = 'http_response'
         self.last_status = response.status_code
         self.last_headers = {key.lower(): value for key,value in response.headers.items()
                              if key.lower() in ('retry-after','ratelimit-reset','date')}
@@ -364,53 +372,61 @@ class NetworkGate:
                 self.pause('server_retry_wait',deadline,record_temporary_wait=True)
 
 
+def _exception_chain(exc, limit=8):
+    chain=[]
+    seen=set()
+    current=exc
+    while isinstance(current,BaseException) and id(current) not in seen and len(chain)<limit:
+        chain.append(current)
+        seen.add(id(current))
+        current=getattr(current,'__cause__',None) or getattr(current,'__context__',None)
+    return chain
+
+
 def error_kind(exc):
-    if isinstance(exc, CollectorError):
-        return exc.kind
-    if _pydantic_validation_error(exc) or _atproto_model_error(exc):
-        return 'sdk_validation_error'
-    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
-        return 'response_decode_error'
-    if _pydantic_json_decode_error(exc):
-        return 'response_decode_error'
-    response = getattr(exc, 'response', None)
-    status = getattr(response, 'status_code', None)
-    if status == 401:
-        return 'authentication_401'
-    if status == 403:
-        return 'access_denied_403'
-    if status == 429:
-        return 'rate_limited_429'
-    if status == 400:
-        content = getattr(response, 'content', None)
-        if getattr(content,'error',None) in ('InvalidCursor','ExpiredCursor'):
-            return 'invalid_cursor'
-        return 'invalid_parameters_400'
-    if status in (502,503,504):
-        return 'temporary_server'
-    if isinstance(exc, PermissionError):
-        return 'private_permissions'
-    if isinstance(exc, RuntimeError):
-        return 'local_lock'
-    chain=[exc, getattr(exc,'response',None)]
-    for candidate in list(chain):
-        for _ in range(4):
-            candidate=getattr(candidate,'__cause__',None) or getattr(candidate,'__context__',None)
-            if candidate is None or candidate in chain:
-                break
-            chain.append(candidate)
+    chain=_exception_chain(exc)
     for cause in chain:
+        for response in (cause,getattr(cause,'response',None)):
+            status=getattr(response,'status_code',None)
+            if isinstance(status,bool) or not isinstance(status,int):
+                continue
+            if status==401:
+                return 'authentication_401'
+            if status==403:
+                return 'access_denied_403'
+            if status==429:
+                return 'rate_limited_429'
+            if status==400:
+                content=getattr(response,'content',None)
+                if getattr(content,'error',None) in ('InvalidCursor','ExpiredCursor'):
+                    return 'invalid_cursor'
+                return 'invalid_parameters_400'
+            if status in (502,503,504):
+                return 'temporary_server'
+    for cause in chain:
+        if isinstance(cause,PermissionError):
+            return 'private_permissions'
+        if isinstance(cause,sqlite3.Error):
+            return 'local_error'
+        if isinstance(cause,RuntimeError):
+            return 'local_lock'
         if isinstance(cause,socket.gaierror):
             return 'dns'
         if isinstance(cause,ssl.SSLError):
             return 'tls'
         if cause and 'proxy' in type(cause).__name__.lower():
             return 'proxy'
-    name = type(exc).__name__.lower()
-    if 'timeout' in name:
-        return 'timeout'
-    if 'network' in name or 'connect' in name:
-        return 'network'
+        name=type(cause).__name__.lower()
+        if 'timeout' in name:
+            return 'timeout'
+        if 'network' in name or 'connect' in name:
+            return 'network'
+    if isinstance(exc,CollectorError):
+        return exc.kind
+    if _pydantic_validation_error(exc) or _atproto_model_error(exc):
+        return 'sdk_validation_error'
+    if isinstance(exc,(json.JSONDecodeError,UnicodeDecodeError)) or _pydantic_json_decode_error(exc):
+        return 'response_decode_error'
     return 'malformed_or_unknown_response'
 
 
@@ -481,27 +497,35 @@ class BlueskyAPI:
             raise CollectorError('login_required')
         self.last_search_diagnostic = None
         self.guard.start_search_attempt()
+        if not isinstance(params, dict):
+            raise self.safe_error(TypeError(), 'search') from None
         try:
+            self.guard.phase = 'sdk_call'
             result = self.client.app.bsky.feed.search_posts(params)
+            self.guard.phase = 'sdk_decode'
             response = result.model_dump(by_alias=True)
         except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            self.guard.phase = 'sdk_decode'
             return self._fallback_search_response(exc)
         except CollectorError:
             raise
         except Exception as exc:
             validation = _pydantic_validation_error(exc)
             if validation is not None:
+                self.guard.phase = 'sdk_decode'
                 return self._fallback_search_response(validation)
             if _pydantic_json_decode_error(exc) or _atproto_model_error(exc):
+                self.guard.phase = 'sdk_decode'
                 return self._fallback_search_response(exc)
             raise self.safe_error(exc, 'search') from None
         else:
+            self.guard.phase = 'envelope_validation'
             return self._validate_search_envelope(response)
         finally:
             self.guard.clear_search_response()
 
     def _diagnostic(self, kind, stage='search', exception=None, field_path=None, error_type=None,
-                    disposition=None):
+                    disposition=None, phase=None):
         details = exception_details(exception) if exception is not None else {}
         if field_path is not None:
             details['field_path'] = field_path
@@ -511,7 +535,12 @@ class BlueskyAPI:
                                self.guard.state.get('until'), content_type_class=self.guard.last_content_type_class,
                                response_bytes=self.guard.last_response_bytes,
                                http_attempt_count=self.guard.search_http_attempt_count if stage == 'search' else None,
-                               disposition=disposition, **details)
+                               disposition=disposition,
+                               phase=phase or self.guard.phase,
+                               search_http_attempt_count=self.guard.operation_http_counts['search'],
+                               refresh_http_attempt_count=self.guard.operation_http_counts['refresh'],
+                               login_http_attempt_count=self.guard.operation_http_counts['login'],
+                               **details)
 
     def _validate_search_envelope(self, response):
         if not isinstance(response, dict):
@@ -527,6 +556,7 @@ class BlueskyAPI:
         return response
 
     def _fallback_search_response(self, exc):
+        failure_phase = self.guard.phase
         raw = self.guard.take_search_response()
         if raw is None:
             kind = error_kind(exc)
@@ -538,11 +568,12 @@ class BlueskyAPI:
             kind = 'response_decode_error'
             raise CollectorError(kind, self._diagnostic(kind, exception=decode_exc,
                                 error_type='json_decode')) from None
+        self.guard.phase = 'envelope_validation'
         self._validate_search_envelope(response)
         kind = error_kind(exc)
         self.last_search_diagnostic = self._diagnostic(
             kind, exception=exc, error_type='json_decode' if kind == 'response_decode_error' else None,
-            disposition='fallback_recovered')
+            disposition='fallback_recovered',phase=failure_phase)
         return response
 
     def configure_credentials(self, handle, app_password):
@@ -582,7 +613,11 @@ class BlueskyAPI:
             kind,stage,status,code,self.guard.last_request,self.guard.state.get('until'),**details,
             content_type_class=self.guard.last_content_type_class,
             response_bytes=self.guard.last_response_bytes,
-            http_attempt_count=self.guard.search_http_attempt_count if stage == 'search' else None))
+            http_attempt_count=self.guard.search_http_attempt_count if stage == 'search' else None,
+            phase=self.guard.phase,
+            search_http_attempt_count=self.guard.operation_http_counts['search'],
+            refresh_http_attempt_count=self.guard.operation_http_counts['refresh'],
+            login_http_attempt_count=self.guard.operation_http_counts['login']))
 
     def close(self):
         if self.request:

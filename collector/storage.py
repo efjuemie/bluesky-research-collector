@@ -269,21 +269,34 @@ class Store:
                 result['diagnostic'] = json.loads(diagnostic[0])
         return result
 
-    def begin_attempt(self, task_id, attempt_id, request_category='search'):
+    def begin_attempt(self, task_id, attempt_id, request_category='search', recovery_continuation=False):
         """Persist a logical request before it can reach the network."""
         if not isinstance(attempt_id,str) or not attempt_id or len(attempt_id)>80:
             raise ValueError('attempt_id无效')
         if request_category not in ('search','login','refresh','other'):
             raise ValueError('request_category无效')
-        task=self.task(task_id)
-        attempt_number=self.conn.execute('''SELECT COALESCE(MAX(attempt_number),0)+1 FROM request_attempts
-            WHERE run_id=? AND task_id=? AND chain_generation=? AND page_number=?''',
-            (task['run_id'],task_id,task['chain_generation'],task['page_count']+1)).fetchone()[0]
         with self.transaction():
+            task=self.task(task_id)
+            page_number=task['page_count']+1
+            cursor_digest=cursor_hash(task['cursor'])
+            from .recovery import RECOVERY_ATTEMPT_EVENT, RecoveryPermitError, _recovery_page_was_consumed, recovery_ticket_for_attempt
+            consumed=_recovery_page_was_consumed(self.conn,task['run_id'],task_id,task['chain_generation'],page_number,cursor_digest)
+            ticket=None
+            if request_category=='search':
+                ticket=recovery_ticket_for_attempt(self.conn,task,recovery_continuation is True)
+            elif task.get('reason')=='resumed_after_recovery_preflight' or consumed or recovery_continuation:
+                raise RecoveryPermitError('recovery_attempt_not_search')
+            attempt_number=self.conn.execute('''SELECT COALESCE(MAX(attempt_number),0)+1 FROM request_attempts
+                WHERE run_id=? AND task_id=? AND chain_generation=? AND page_number=?''',
+                (task['run_id'],task_id,task['chain_generation'],page_number)).fetchone()[0]
             self.conn.execute('''INSERT INTO request_attempts(attempt_id,run_id,task_id,page_number,chain_generation,
                 attempt_number,cursor_hash,request_category,started_at) VALUES(?,?,?,?,?,?,?,?,?)''',
-                (attempt_id,task['run_id'],task_id,task['page_count']+1,task['chain_generation'],attempt_number,
-                 cursor_hash(task['cursor']),request_category,now()))
+                (attempt_id,task['run_id'],task_id,page_number,task['chain_generation'],attempt_number,
+                 cursor_digest,request_category,now()))
+            if ticket and not ticket['continuation']:
+                details=json_value({'approval_event_id':ticket['approval_event_id'],'attempt_id':attempt_id,'target':ticket['target']})
+                self.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                    (task['run_id'],RECOVERY_ATTEMPT_EVENT,now(),details))
             self.conn.execute('UPDATE runs SET search_requests=search_requests+1 WHERE run_id=?',(task['run_id'],))
             metrics=self.conn.execute('SELECT 1 FROM request_metrics WHERE run_id=?',(task['run_id'],)).fetchone()
             if metrics:
@@ -291,9 +304,9 @@ class Store:
                 self.conn.execute('UPDATE request_metrics SET logical_search_calls=logical_search_calls+1,'+category+'='+category+'+1 WHERE run_id=?',(task['run_id'],))
                 if attempt_number>1:
                     self.conn.execute('UPDATE request_metrics SET retry_attempts=COALESCE(retry_attempts,0)+1 WHERE run_id=?',(task['run_id'],))
-        return dict(attempt_id=attempt_id,run_id=task['run_id'],task_id=task_id,page_number=task['page_count']+1,
+        return dict(attempt_id=attempt_id,run_id=task['run_id'],task_id=task_id,page_number=page_number,
                     chain_generation=task['chain_generation'],attempt_number=attempt_number,
-                    cursor_hash=cursor_hash(task['cursor']))
+                    cursor_hash=cursor_digest)
 
     def update_attempt(self, attempt_id, outcome=None, **fields):
         allowed={
@@ -391,7 +404,12 @@ class Store:
             sdk_version=diagnostic.get('sdk_version'), pydantic_version=diagnostic.get('pydantic_version'),
             field_path=diagnostic.get('field_path'), error_type=diagnostic.get('error_type'),
             content_type_class=diagnostic.get('content_type_class'), response_bytes=diagnostic.get('response_bytes'),
-            http_attempt_count=diagnostic.get('http_attempt_count'), disposition=diagnostic.get('disposition'))
+            http_attempt_count=diagnostic.get('http_attempt_count'), disposition=diagnostic.get('disposition'),
+            exception_chain=diagnostic.get('exception_chain'),frames=diagnostic.get('frames'),
+            phase=diagnostic.get('phase'),
+            search_http_attempt_count=diagnostic.get('search_http_attempt_count'),
+            refresh_http_attempt_count=diagnostic.get('refresh_http_attempt_count'),
+            login_http_attempt_count=diagnostic.get('login_http_attempt_count'))
         with self.transaction():
             error_id = self.conn.execute('INSERT INTO errors(run_id,task_id,kind,created_at,attempt_id) VALUES(?,?,?,?,?)',(run_id,task_id,kind,now(),attempt_id)).lastrowid
             self.conn.execute('INSERT INTO error_details VALUES(?,?)',(error_id,json_value(safe)))
@@ -492,6 +510,7 @@ class Store:
             self.conn.execute('UPDATE page_audit SET task_new=?,global_new=? WHERE page_id=?',(task_new,global_new,page))
             self.conn.execute('''UPDATE tasks SET cursor=?,page_count=page_count+1,
                 hits_first=CASE WHEN page_count=0 THEN ? ELSE hits_first END,hits_last=?,state='running',
+                reason=CASE WHEN reason='resumed_after_recovery_preflight' THEN NULL ELSE reason END,
                 coverage_quality='unknown' WHERE task_id=?''',
                 (output_cursor,hits_total,hits_total,task_id))
             if attempt_id is not None:
@@ -499,6 +518,8 @@ class Store:
                     disposition=COALESCE(disposition,'page_committed'),committed_page_id=? WHERE attempt_id=?''',(stamp,page,attempt_id))
             self.conn.execute('''UPDATE request_metrics SET committed_pages=COALESCE(committed_pages,0)+1,
                 quarantined_records=COALESCE(quarantined_records,0)+? WHERE run_id=?''',(len(quarantined),task['run_id']))
+            from .recovery import _persist_resolved_error_dispositions
+            _persist_resolved_error_dispositions(self.conn,task['run_id'])
             self._refresh_task_quality(task_id)
         return task_new, global_new
 

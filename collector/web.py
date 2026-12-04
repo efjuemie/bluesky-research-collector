@@ -320,13 +320,24 @@ def create_app(root=None, api_factory=None):
             counts={row['state']:row['n'] for row in conn.execute(
                 "SELECT state,COUNT(*) n FROM tasks WHERE run_id=? GROUP BY state",(run_id,))}
             cutoff=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
-            skipped=sum(counts.get(s,0) for s in ('incomplete','exhausted_unverified','failed','paused_access','window_deferred'))
             target=result.get('target') or {}
-            if target.get('state') in ('incomplete','exhausted_unverified','failed','paused_access','window_deferred'):
-                skipped=max(0,skipped-1)
+            from .scheduler import _leaves
+            leaves=_leaves(conn,run_id)
+            skipped_ids={task['task_id'] for task in leaves if task['execution_state']=='cursor_exhausted'}
+            review_windows=sum(task['state'] in ('incomplete','exhausted_unverified','failed','window_deferred') for task in leaves)
+            interrupted_ids={task['task_id'] for task in leaves if task['execution_state'] in ('interrupted','recovery_pending') or
+                             task['state'] in ('partial','paused_access') or
+                             (task['state']=='failed' and task['reason']=='malformed_or_unknown_response')}
+            parents={row[0] for row in conn.execute('''SELECT parent.task_id FROM tasks parent
+                WHERE parent.run_id=? AND EXISTS(SELECT 1 FROM task_plans child WHERE child.parent_task_id=parent.task_id)''',(run_id,))}
+            skipped_ids.update(parents)
+            if target.get('task_id') in skipped_ids:
+                skipped_ids.remove(target['task_id'])
             result.update(
-                pending_windows=sum(counts.get(s,0) for s in ('pending','running','partial','paused_manual','paused_budget')),
-                skipped_windows=skipped,
+                pending_windows=sum(counts.get(s,0) for s in ('pending','running','paused_manual','paused_budget')),
+                interrupted_windows=len(interrupted_ids),
+                review_windows=review_windows,
+                skipped_windows=len(skipped_ids),
                 config_match=not plan_blockers,
                 database_integrity_ok=conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok',
                 foreign_keys_clear=not bool(conn.execute('PRAGMA foreign_key_check').fetchone()),

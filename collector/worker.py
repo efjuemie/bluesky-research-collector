@@ -9,7 +9,7 @@ from uuid import uuid4
 from datetime import timezone as utc_timezone
 
 from .api import CollectorError, error_kind, retry_deadline
-from .diagnostics import safe_diagnostic
+from .diagnostics import exception_details, safe_diagnostic
 from .parser import URI, normalize_post, parse_time
 from .storage import cursor_hash, public_post
 from .parser import json_value
@@ -89,6 +89,42 @@ def _attempt_diagnostic(api, exc=None):
     return {key:value for key,value in fields.items() if value is not None}
 
 
+def _exception_diagnostic(api, exc, kind):
+    base=getattr(exc,'diagnostic',None)
+    base=base if isinstance(base,dict) else {}
+    guard=getattr(api,'guard',None)
+    request=base.get('request')
+    if not isinstance(request,dict):
+        request=getattr(guard,'last_request',None)
+    status=base.get('http_status')
+    if status is None and guard is not None:
+        status=getattr(guard,'last_status',None)
+    http_attempt_count=base.get('http_attempt_count')
+    if http_attempt_count is None and guard is not None:
+        http_attempt_count=getattr(guard,'search_http_attempt_count',None)
+    response_bytes=base.get('response_bytes')
+    if response_bytes is None and guard is not None:
+        response_bytes=getattr(guard,'last_response_bytes',None)
+    content_type=base.get('content_type_class')
+    if content_type is None and guard is not None:
+        content_type=getattr(guard,'last_content_type_class',None)
+    operation_counts=getattr(guard,'operation_http_counts',{})
+    details=exception_details(exc)
+    return safe_diagnostic(kind,base.get('stage') or 'search',status,base.get('official_error_code'),request,
+        base.get('wait_until_epoch'),content_type_class=content_type,response_bytes=response_bytes,
+        http_attempt_count=http_attempt_count,phase=base.get('phase') or getattr(guard,'phase',None),
+        search_http_attempt_count=base.get('search_http_attempt_count',operation_counts.get('search')),
+        refresh_http_attempt_count=base.get('refresh_http_attempt_count',operation_counts.get('refresh')),
+        login_http_attempt_count=base.get('login_http_attempt_count',operation_counts.get('login')),
+        exception_class=base.get('exception_class') or details.get('exception_class'),
+        sdk_version=base.get('sdk_version') or details.get('sdk_version'),
+        pydantic_version=base.get('pydantic_version') or details.get('pydantic_version'),
+        field_path=base.get('field_path') or details.get('field_path'),
+        error_type=base.get('error_type') or details.get('error_type'),
+        exception_chain=base.get('exception_chain') or details.get('exception_chain'),
+        frames=base.get('frames') or details.get('frames'))
+
+
 def _post_digest(raw):
     return hashlib.sha256(json_value(public_post(raw)).encode()).hexdigest()
 
@@ -113,6 +149,11 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
     task = store.task(task_id)
     if task['state'] in TERMINAL:
         return task
+    from .recovery import approved_run_recovery
+    recovery_target=(task.get('reason')=='resumed_after_recovery_preflight' or
+                     approved_run_recovery(store,task['run_id'])==task_id)
+    recovery_identity=(task.get('chain_generation',0),task['page_count']+1,cursor_hash(task['cursor'])) if recovery_target else None
+    recovery_attempt_started=False
     # A process can die after page commit but before the summary state update.
     # The committed final cursor/anomaly is authoritative; never search again.
     last = store.conn.execute('SELECT * FROM page_audit WHERE task_id=? ORDER BY page_id DESC LIMIT 1',(task_id,)).fetchone()
@@ -174,9 +215,19 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
         if prior_attempts >= policy['max_search_attempts']:
             store.set_state(task_id,'failed','search_attempt_limit_requires_review')
             break
-        store.set_state(task_id,'running')
         attempt_id=uuid4().hex
-        attempt=store.begin_attempt(task_id,attempt_id)
+        current_recovery_identity=(task.get('chain_generation',0),task['page_count']+1,cursor_hash(task['cursor']))
+        same_recovery_page=recovery_target and current_recovery_identity==recovery_identity
+        from .recovery import RecoveryPermitError
+        try:
+            attempt=store.begin_attempt(task_id,attempt_id,
+                                        recovery_continuation=same_recovery_page and recovery_attempt_started)
+        except RecoveryPermitError as exc:
+            store.set_state(task_id,'failed',exc.safe_reason)
+            break
+        if same_recovery_page:
+            recovery_attempt_started=True
+        store.set_state(task_id,'running','resumed_after_recovery_preflight' if same_recovery_page else None)
         started = time.monotonic()
         try:
             response = api.search(params)
@@ -194,7 +245,7 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
                 attempt_fields['retry_allowed']=True
                 store.update_attempt(attempt_id,'failed',error_kind=kind,
                                      disposition='parse_retry_scheduled',**attempt_fields)
-                store.record_error(run_id,task_id,kind,getattr(exc,'diagnostic',None),attempt_id=attempt_id)
+                store.record_error(run_id,task_id,kind,_exception_diagnostic(api,exc,kind),attempt_id=attempt_id)
                 with store.conn:
                     store.conn.execute('UPDATE request_metrics SET application_parse_failures=COALESCE(application_parse_failures,0)+1 WHERE run_id=?',(run_id,))
                 parse_retries+=1
@@ -228,7 +279,7 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
                 store.update_attempt(attempt_id,'retry_wait' if transient_retry else 'failed',error_kind=kind,
                                      disposition=attempt_fields.pop('disposition',None) or ('global_pause' if kind=='malformed_or_unknown_response' else 'window_deferred'),
                                      **attempt_fields)
-            store.record_error(run_id,task_id,kind,getattr(exc,'diagnostic',None),attempt_id=attempt_id)
+            store.record_error(run_id,task_id,kind,_exception_diagnostic(api,exc,kind),attempt_id=attempt_id)
             if transient_retry:
                 # Polling makes a pause responsive during backoff.
                 for _ in range(int(wait*10)+1):
