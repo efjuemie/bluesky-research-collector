@@ -383,7 +383,8 @@ class Store:
         allowed_kinds = set(ACTIONS) | {'temporary_server','local_error','malformed_response','malformed_posts','malformed_hits_total','malformed_post'}
         kind = kind if kind in allowed_kinds else 'malformed_or_unknown_response'
         stage = diagnostic.get('stage')
-        if stage not in ('search','auth_refresh','auth_restore_session','auth_create_session','local','collection'):
+        if stage not in ('search','auth_refresh','auth_restore_session','auth_create_session',
+                         'auth_session_lock','local','collection'):
             stage = 'search'
         status = diagnostic.get('http_status')
         if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:

@@ -221,6 +221,30 @@ def test_parse_retry_handles_real_api_collector_error_once(tmp_path):
         assert store.conn.execute('SELECT application_parse_failures FROM request_metrics WHERE run_id=?',(run,)).fetchone()[0]==1
 
 
+def test_timeout_retry_is_bounded_to_the_same_uncommitted_page(tmp_path):
+    diagnostic={'stage':'search','safe_error_kind':'timeout','http_status':None,
+                'request_category':'search','request_path':'/xrpc/app.bsky.feed.searchPosts',
+                'exception_class':'ReadTimeout','phase':'http_response','retry_allowed':True,
+                'http_attempt_count':1,'search_http_attempt_count':1,
+                'refresh_http_attempt_count':0,'login_http_attempt_count':0}
+    class SequenceAPI:
+        def __init__(self): self.guard=Guard(); self.calls=[]
+        def search(self,params):
+            self.calls.append(dict(params))
+            if len(self.calls)==1:
+                raise CollectorError('timeout',diagnostic)
+            return {'posts':[post()],'hitsTotal':1}
+    with Store(tmp_path/'timeout-retry.sqlite') as store:
+        run,task=make_task(store)
+        api=SequenceAPI()
+        result=collect_task(store,api,task,START,END,sleep=lambda _:None)
+        attempts=store.conn.execute('SELECT page_number,cursor_hash,outcome,error_kind,retry_allowed FROM request_attempts WHERE task_id=? ORDER BY attempt_number',(task,)).fetchall()
+        assert result['state']=='complete_reported'
+        assert len(api.calls)==2 and api.calls[0]==api.calls[1]
+        assert [(row['page_number'],row['cursor_hash'],row['outcome'],row['error_kind'],row['retry_allowed']) for row in attempts]==[
+            (1,None,'retry_wait','timeout',1),(1,None,'committed',None,0)]
+
+
 def test_temporary_server_without_retry_after_uses_finite_network_retry(tmp_path):
     class SequenceAPI:
         def __init__(self):

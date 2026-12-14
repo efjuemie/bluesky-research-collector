@@ -1,5 +1,6 @@
 """Private local configuration. Never include these files in research output."""
 import json
+import errno
 import os
 import re
 import stat
@@ -67,34 +68,91 @@ class FileLock:
                     self.stream.write(b'0')
                     self.stream.flush()
                 self.stream.seek(0)
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError as exc:
+                    if _lock_contention(exc):
+                        raise FileLockBusyError() from None
+                    raise
             else:
                 import fcntl
                 os.fchmod(self.stream.fileno(), 0o600)
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (OSError, IOError):
+                try:
+                    fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if _lock_contention(exc):
+                        raise FileLockBusyError() from None
+                    raise
+        except BaseException:
             self.stream.close()
             self.stream = None
-            raise RuntimeError('已有进程使用此项目或会话') from None
+            raise
         return self
 
     def release(self):
         if self.stream:
+            stream, self.stream = self.stream, None
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            finally:
+                stream.close()
+
+    @classmethod
+    def is_locked(cls, path):
+        """Probe an existing lock file without creating or modifying it."""
+        try:
+            stream = open(path, 'r+b')
+        except FileNotFoundError:
+            return False
+        try:
             if os.name == 'nt':
                 import msvcrt
-                self.stream.seek(0)
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_UNLCK, 1)
+                stream.seek(0)
+                if not stream.read(1):
+                    return False
+                stream.seek(0)
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError as exc:
+                    if _lock_contention(exc):
+                        return True
+                    raise
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
-            self.stream.close()
-            self.stream = None
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if _lock_contention(exc):
+                        return True
+                    raise
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            return False
+        finally:
+            stream.close()
 
     def __enter__(self):
         return self.acquire()
 
     def __exit__(self, *args):
         self.release()
+
+
+class FileLockBusyError(RuntimeError):
+    """A nonblocking OS lock request found another holder."""
+
+
+def _lock_contention(exc):
+    if os.name == 'nt':
+        return (exc.errno == errno.EACCES or
+                getattr(exc, 'winerror', None) in (33, 36))
+    return exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
 
 
 def normalize_handle(handle):

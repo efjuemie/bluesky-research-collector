@@ -72,6 +72,34 @@ def make_recoverable_run(store,pages=20,cursor=True,hits_total=21,extra_keywords
     return run,task,saved_cursor
 
 
+def make_stream_consumed_run(store,pages=11):
+    run=initialize_run(store,{'start_date':'2026-11-04','end_date':'2026-11-04','keywords':['fixture'],
+                              'max_search_requests':100,'max_runtime_minutes':30})
+    task=store.conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND q='fixture'",(run,)).fetchone()[0]
+    saved_cursor=None
+    for page_number in range(1,pages+1):
+        raw=[_post(page_number)]
+        record=normalize_post(raw[0],START,END)
+        saved_cursor='opaque-cursor-%s'%page_number
+        store.record_page(task,[record],saved_cursor,21,hashlib.sha256(raw[0]['uri'].encode()).hexdigest(),raw_posts=raw)
+    attempt_id=uuid4().hex
+    store.begin_attempt(task,attempt_id)
+    store.update_attempt(attempt_id,'failed',error_kind='local_lock',exception_class='StreamConsumed',
+                         http_status=200,http_attempt_count=1,response_bytes=0,disposition='window_deferred')
+    store.set_state(task,'failed','local_lock')
+    with store.conn:
+        store.conn.execute("UPDATE runs SET state='failed',reason='local_lock',search_requests=? WHERE run_id=?",(pages+1,run))
+        store.conn.execute('UPDATE request_metrics SET logical_search_calls=?,probe_search_calls=1,pagination_search_calls=?,http_calls=1 WHERE run_id=?',
+                           (pages+1,pages,run))
+    diagnostic={'stage':'search','safe_error_kind':'local_lock','http_status':200,
+                'request_category':'search','request_host':'api.bsky.app',
+                'request_path':'/xrpc/app.bsky.feed.searchPosts','exception_class':'StreamConsumed',
+                'phase':'http_response','response_bytes':0,'http_attempt_count':1,
+                'search_http_attempt_count':1,'refresh_http_attempt_count':0,'login_http_attempt_count':0}
+    store.record_error(run,task,'local_lock',diagnostic,attempt_id=attempt_id)
+    return run,task,saved_cursor
+
+
 class ResumeAPI:
     def __init__(self,response):
         self.response=response
@@ -144,6 +172,44 @@ def test_consumed_recovery_permit_blocks_scheduler_restart_before_http(store):
     assert result['state']=='failed'
     assert result['reason']=='recovery_attempt_already_consumed'
     assert store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='same_run_recovery_attempt_started'",(run,)).fetchone()[0]==1
+
+
+def test_historical_stream_consumed_local_lock_recovers_only_exact_saved_page(store):
+    run,task,saved_cursor=make_stream_consumed_run(store)
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert report['eligible'],report['blockers']
+    assert report['target']['source_type']=='historical_stream_consumed'
+    assert report['target']['task_id']==task
+    assert (report['target']['page_count'],report['target']['page_number'])==(11,12)
+    assert report['target']['cursor_hash']==cursor_hash(saved_cursor)
+
+    prepare_run_recovery(store,run,confirmed=True,access_status={'session_lock_available':True})
+    api=ResumeAPI({'posts':[_post(12)],'hitsTotal':21})
+    result=run_collection(store,api,run)
+    assert result['state']=='completed_with_quality_warnings'
+    assert len(api.calls)==1 and api.calls[0]['cursor']==saved_cursor
+    attempt=store.conn.execute('SELECT page_number,cursor_hash,committed_page_id FROM request_attempts WHERE task_id=? ORDER BY attempt_number DESC LIMIT 1',(task,)).fetchone()
+    assert (attempt['page_number'],attempt['cursor_hash'])==(12,cursor_hash(saved_cursor))
+    assert attempt['committed_page_id'] is not None
+
+
+def test_historical_stream_consumed_recovery_rejects_incomplete_evidence(store):
+    run,_,_=make_stream_consumed_run(store)
+    with store.conn:
+        store.conn.execute("UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.phase','sdk_decode')")
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert not report['eligible']
+    assert 'unresolved_error_requires_review' in report['blockers']
+
+
+def test_login_session_lock_error_does_not_invalidate_consumed_recovery_permit(store):
+    run,task,_=make_recoverable_run(store,pages=4)
+    prepare_run_recovery(store,run,confirmed=True,access_status={'session_lock_available':True})
+    diagnostic={'stage':'auth_session_lock','safe_error_kind':'local_lock','http_status':None,
+                'exception_class':'FileLockBusyError','phase':'session_lock','http_attempt_count':0,
+                'search_http_attempt_count':0,'refresh_http_attempt_count':0,'login_http_attempt_count':0}
+    store.record_error(run,None,'local_lock',diagnostic)
+    assert approved_run_recovery(store,run)==task
 
 
 def test_unconsumed_permit_survives_pre_request_pause_and_scheduler_resume(store):

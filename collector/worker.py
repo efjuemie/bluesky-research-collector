@@ -140,7 +140,7 @@ def declared_time_key(value):
     return utc_second, fraction.group(1).rstrip('0') if fraction else ''
 
 
-def collect_task(store, api, task_id, study_start, study_end, timezone='America/New_York', max_search_requests=None, max_unique_posts=None, max_runtime_minutes=None, should_stop=lambda:False, page_size=100, sleep=time.sleep, max_pages=None, on_page=lambda:None, gate_should_stop=None, policy=None):
+def collect_task(store, api, task_id, study_start, study_end, timezone='America/New_York', max_search_requests=None, max_unique_posts=None, max_runtime_minutes=None, should_stop=lambda:False, page_size=100, sleep=time.sleep, max_pages=None, on_page=lambda:None, gate_should_stop=None, policy=None, recovery_continuation=None):
     if not 1 <= page_size <= 100:
         raise ValueError('page_size 必须在1–100')
     for budget in (max_search_requests,max_unique_posts,max_runtime_minutes):
@@ -154,6 +154,11 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
                      approved_run_recovery(store,task['run_id'])==task_id)
     recovery_identity=(task.get('chain_generation',0),task['page_count']+1,cursor_hash(task['cursor'])) if recovery_target else None
     recovery_attempt_started=False
+    if (isinstance(recovery_continuation,(tuple,list)) and len(recovery_continuation)==3 and
+            tuple(recovery_continuation)==(task.get('chain_generation',0),task['page_count']+1,cursor_hash(task['cursor']))):
+        recovery_target=True
+        recovery_identity=tuple(recovery_continuation)
+        recovery_attempt_started=True
     # A process can die after page commit but before the summary state update.
     # The committed final cursor/anomaly is authoritative; never search again.
     last = store.conn.execute('SELECT * FROM page_audit WHERE task_id=? ORDER BY page_id DESC LIMIT 1',(task_id,)).fetchone()
@@ -432,7 +437,10 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
             break
         seen_pages.add(fingerprint)
         seen_cursors.add(cursor_hash(cursor))
-    return store.task(task_id)
+    result=store.task(task_id)
+    if result['state']=='paused_access' and recovery_target and recovery_attempt_started and recovery_identity is not None:
+        result['_recovery_continuation']={'identity':recovery_identity,'attempt_id':attempt_id}
+    return result
 
 
 def finish_task(store, task_id):

@@ -14,8 +14,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
+from httpx import ReadError, RemoteProtocolError, ResponseNotRead
 
-from .auth import FileLock, atomic_json, read_private, normalize_handle
+from .auth import FileLock, FileLockBusyError, atomic_json, read_private, normalize_handle
 from .diagnostics import safe_diagnostic, exception_details, OFFICIAL_CODES
 
 
@@ -191,6 +192,15 @@ class NetworkGate:
         self.last_content_type_class = 'missing'
         self.phase = 'params_prepare'
 
+    def start_login_attempt(self):
+        self.last_status = None
+        self.last_headers = {}
+        self.last_request = None
+        self.operation_http_counts = dict(search=0,refresh=0,login=0,other=0)
+        self.last_response_bytes = 0
+        self.last_content_type_class = 'missing'
+        self.phase = 'session_lock'
+
     def take_search_response(self):
         body = self.search_response_body
         self.clear_search_response()
@@ -287,6 +297,12 @@ class NetworkGate:
         # httpx re-runs request hooks for redirects. Check the password-bearing
         # POST before counters or transport; 307/308 must not forward it elsewhere.
         self.clear_search_response()
+        self.phase = 'http_before'
+        self.last_status = None
+        self.last_headers = {}
+        self.last_request = None
+        self.last_response_bytes = 0
+        self.last_content_type_class = 'missing'
         payload = request.read()
         try:
             body = json.loads(payload) if payload else {}
@@ -304,13 +320,17 @@ class NetworkGate:
             raise CollectorError('paused_by_user')
         delay = max(0, self.interval - (self.clock() - self.last)) if self.last is not None else 0
         end = self.clock() + delay
-        while self.clock() < end:
+        while True:
+            remaining = end - self.clock()
+            if remaining <= 0:
+                break
             if self.should_stop():
                 raise CollectorError('paused_by_user')
-            self.sleep(min(0.1, end-self.clock()))
+            self.sleep(min(0.1, remaining))
         if self.should_stop():
             raise CollectorError('paused_by_user')
         current = read_private(self.path) or {}
+        self.state = current
         if current.get('reason'):
             raise AccessPaused(current['reason'])
         self.last_status = None
@@ -345,18 +365,6 @@ class NetworkGate:
             self.last_content_type_class = 'text'
         else:
             self.last_content_type_class = 'other'
-        try:
-            body = response.content
-        except Exception:
-            try:
-                body = response.read()
-            except Exception:
-                body = None
-        self.last_response_bytes = len(body) if body is not None else 0
-        if (response.status_code == 200 and self.last_request and
-                self.last_request.get('request_category') == 'search' and body is not None and
-                len(body) <= self.SEARCH_RESPONSE_CACHE_LIMIT):
-            self.search_response_body = body
         if response.status_code >= 400:
             self.counters['failed'] += 1
         if response.headers.get('cf-mitigated', '').lower() == 'challenge':
@@ -364,12 +372,28 @@ class NetworkGate:
             raise AccessPaused('access_challenge')
         if response.status_code == 403:
             self.pause('access_denied_403')
-        elif response.status_code == 429:
+            return
+        if response.status_code == 429:
             self.pause('rate_limited_429', retry_deadline(response.headers,self.wall), record_temporary_wait=True)
-        elif response.status_code in (502,503,504):
+            return
+        if response.status_code in (502,503,504):
             deadline=retry_deadline(response.headers,self.wall)
             if deadline is not None and deadline > self.wall():
                 self.pause('server_retry_wait',deadline,record_temporary_wait=True)
+                return
+        self.phase = 'http_response_body'
+        try:
+            body = response.content
+        except ResponseNotRead:
+            # The response hook runs before SDK decoding. Read an unbuffered
+            # response once, but preserve transport failures from that read.
+            body = response.read()
+        self.last_response_bytes = len(body) if body is not None else 0
+        if (response.status_code == 200 and self.last_request and
+                self.last_request.get('request_category') == 'search' and body is not None and
+                len(body) <= self.SEARCH_RESPONSE_CACHE_LIMIT):
+            self.search_response_body = body
+        self.phase = 'http_response'
 
 
 def _exception_chain(exc, limit=8):
@@ -383,37 +407,50 @@ def _exception_chain(exc, limit=8):
     return chain
 
 
+def _http_status_kind(status, response=None):
+    if isinstance(status,bool) or not isinstance(status,int):
+        return None
+    if status==401:
+        return 'authentication_401'
+    if status==403:
+        return 'access_denied_403'
+    if status==429:
+        return 'rate_limited_429'
+    if status==400:
+        try:
+            content=getattr(response,'content',None)
+        except Exception:
+            content=None
+        if getattr(content,'error',None) in ('InvalidCursor','ExpiredCursor'):
+            return 'invalid_cursor'
+        return 'invalid_parameters_400'
+    if status in (502,503,504):
+        return 'temporary_server'
+    return None
+
+
 def error_kind(exc):
     chain=_exception_chain(exc)
     for cause in chain:
         for response in (cause,getattr(cause,'response',None)):
-            status=getattr(response,'status_code',None)
-            if isinstance(status,bool) or not isinstance(status,int):
-                continue
-            if status==401:
-                return 'authentication_401'
-            if status==403:
-                return 'access_denied_403'
-            if status==429:
-                return 'rate_limited_429'
-            if status==400:
-                content=getattr(response,'content',None)
-                if getattr(content,'error',None) in ('InvalidCursor','ExpiredCursor'):
-                    return 'invalid_cursor'
-                return 'invalid_parameters_400'
-            if status in (502,503,504):
-                return 'temporary_server'
+            kind=_http_status_kind(getattr(response,'status_code',None),response)
+            if kind:
+                return kind
     for cause in chain:
+        if isinstance(cause,CollectorError):
+            return cause.kind
         if isinstance(cause,PermissionError):
             return 'private_permissions'
         if isinstance(cause,sqlite3.Error):
             return 'local_error'
-        if isinstance(cause,RuntimeError):
+        if isinstance(cause,FileLockBusyError):
             return 'local_lock'
         if isinstance(cause,socket.gaierror):
             return 'dns'
         if isinstance(cause,ssl.SSLError):
             return 'tls'
+        if isinstance(cause,(ReadError,RemoteProtocolError)):
+            return 'network'
         if cause and 'proxy' in type(cause).__name__.lower():
             return 'proxy'
         name=type(cause).__name__.lower()
@@ -421,8 +458,8 @@ def error_kind(exc):
             return 'timeout'
         if 'network' in name or 'connect' in name:
             return 'network'
-    if isinstance(exc,CollectorError):
-        return exc.kind
+        if isinstance(cause, OSError):
+            return 'local_error'
     if _pydantic_validation_error(exc) or _atproto_model_error(exc):
         return 'sdk_validation_error'
     if isinstance(exc,(json.JSONDecodeError,UnicodeDecodeError)) or _pydantic_json_decode_error(exc):
@@ -446,8 +483,10 @@ class BlueskyAPI:
             return
         from atproto import Client
         from atproto_client.request import Request
+        self.guard.start_login_attempt()
         try:
             self.lock = FileLock(self.root/'session.lock').acquire()
+            self.guard.phase = 'unknown'
             candidate = credentials is not None
             credentials = credentials if candidate else read_private(self.root/'credentials.local.json')
             if not credentials or not credentials.get('app_password'):
@@ -490,7 +529,9 @@ class BlueskyAPI:
             self.close()
             if isinstance(exc,(KeyboardInterrupt,SystemExit)):
                 raise
-            raise self.safe_error(exc, 'auth_'+('restore_session' if self.session_mode=='restored' else 'create_session')) from None
+            stage = ('auth_session_lock' if isinstance(exc, FileLockBusyError) else
+                     'auth_'+('restore_session' if self.session_mode=='restored' else 'create_session'))
+            raise self.safe_error(exc, stage) from None
 
     def search(self, params):
         if self.client is None:
@@ -507,7 +548,9 @@ class BlueskyAPI:
         except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             self.guard.phase = 'sdk_decode'
             return self._fallback_search_response(exc)
-        except CollectorError:
+        except CollectorError as exc:
+            if exc.diagnostic.get('stage') == 'local':
+                raise self.safe_error(exc, 'search') from None
             raise
         except Exception as exc:
             validation = _pydantic_validation_error(exc)
@@ -534,7 +577,10 @@ class BlueskyAPI:
         return safe_diagnostic(kind, stage, self.guard.last_status, None, self.guard.last_request,
                                self.guard.state.get('until'), content_type_class=self.guard.last_content_type_class,
                                response_bytes=self.guard.last_response_bytes,
-                               http_attempt_count=self.guard.search_http_attempt_count if stage == 'search' else None,
+                               http_attempt_count=(self.guard.search_http_attempt_count if stage == 'search' else
+                                                   self.guard.operation_http_counts['refresh'] if stage == 'auth_refresh' else
+                                                   sum(self.guard.operation_http_counts.values()) if stage.startswith('auth_') else
+                                                   self.guard.counters['http']),
                                disposition=disposition,
                                phase=phase or self.guard.phase,
                                search_http_attempt_count=self.guard.operation_http_counts['search'],
@@ -603,27 +649,46 @@ class BlueskyAPI:
         if self.guard.last_request and self.guard.last_request.get('request_category')=='refresh':
             stage='auth_refresh'
         response=getattr(exc,'response',None)
-        content=getattr(response,'content',None)
+        try:
+            content=getattr(response,'content',None)
+        except Exception:
+            content=None
         code=getattr(content,'error',None)
         status=getattr(response,'status_code',None)
-        if status is None and self.guard.last_status and kind not in ('private_permissions','invalid_credentials','credentials_not_configured','local_lock','unsafe_authentication_target'):
+        if status is None and self.guard.phase in ('http_response','http_response_body'):
             status=self.guard.last_status
+        status_kind=_http_status_kind(status,response)
+        chain=_exception_chain(exc)
+        explicit_collector_error=any(isinstance(cause,CollectorError) for cause in chain)
+        structured_http_error=any(
+            _http_status_kind(getattr(candidate,'status_code',None),candidate) is not None
+            for cause in chain
+            for candidate in (cause,getattr(cause,'response',None)))
+        if self.guard.state.get('reason')=='access_challenge' and not structured_http_error:
+            kind='access_challenge'
+        elif status_kind is not None and not explicit_collector_error and not structured_http_error:
+            kind=status_kind
         details = exception_details(exc)
         return CollectorError(kind,safe_diagnostic(
             kind,stage,status,code,self.guard.last_request,self.guard.state.get('until'),**details,
             content_type_class=self.guard.last_content_type_class,
             response_bytes=self.guard.last_response_bytes,
-            http_attempt_count=self.guard.search_http_attempt_count if stage == 'search' else None,
+            http_attempt_count=(self.guard.search_http_attempt_count if stage == 'search' else
+                                self.guard.operation_http_counts['refresh'] if stage == 'auth_refresh' else
+                                sum(self.guard.operation_http_counts.values()) if stage.startswith('auth_') else
+                                self.guard.counters['http']),
             phase=self.guard.phase,
             search_http_attempt_count=self.guard.operation_http_counts['search'],
             refresh_http_attempt_count=self.guard.operation_http_counts['refresh'],
             login_http_attempt_count=self.guard.operation_http_counts['login']))
 
     def close(self):
-        if self.request:
-            self.request.close()
-            self.request = None
-        self.client = None
-        if self.lock:
-            self.lock.release()
-            self.lock = None
+        request, self.request = self.request, None
+        try:
+            if request:
+                request.close()
+        finally:
+            self.client = None
+            if self.lock:
+                lock, self.lock = self.lock, None
+                lock.release()

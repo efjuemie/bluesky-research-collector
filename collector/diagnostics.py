@@ -95,12 +95,14 @@ def exception_details(exc):
         current=getattr(current,'__cause__',None) or getattr(current,'__context__',None)
     frames=[]
     tb=exc.__traceback__
-    while tb is not None and len(frames)<8:
+    while tb is not None:
         frame=tb.tb_frame
         module=frame.f_globals.get('__name__','')
         function=frame.f_code.co_name
         if isinstance(module,str) and re.fullmatch(r'[A-Za-z0-9_.]{1,100}',module) and isinstance(function,str) and re.fullmatch(r'[A-Za-z0-9_]{1,80}',function):
             frames.append({'module':module,'function':function,'line':tb.tb_lineno})
+            if len(frames)>8:
+                frames.pop(0)
         tb=tb.tb_next
     return dict(exception_class=class_name, sdk_version=_package_version('atproto'),
                 pydantic_version=_package_version('pydantic'),
@@ -154,7 +156,7 @@ def safe_diagnostic(kind, stage='local', status=None, code=None, request=None, u
     if disposition in ('fallback_recovered', 'manual_review', 'recovery_pending'):
         result['disposition'] = disposition
     if phase in ('params_prepare','sdk_call','sdk_decode','envelope_validation',
-                 'http_before','http_response','unknown'):
+                 'http_before','http_response','http_response_body','session_lock','unknown'):
         result['phase'] = phase
     for key, value in (('search_http_attempt_count',search_http_attempt_count),
                        ('refresh_http_attempt_count',refresh_http_attempt_count),

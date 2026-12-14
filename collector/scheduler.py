@@ -173,8 +173,9 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
     initial_run=store.conn.execute('SELECT state FROM runs WHERE run_id=?',(run_id,)).fetchone()
     initial_state=initial_run[0] if initial_run else None
     policy=normalize_run_policy(control['policy_json'])
-    from .recovery import approved_run_recovery
+    from .recovery import _recovery_page_was_consumed, approved_run_recovery
     recovery_task_id=approved_run_recovery(store,run_id)
+    recovery_continuation_identity=None
     tail_reviewed=set()
     for row in store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='deferred_tail_review_started'",(run_id,)):
         try:
@@ -444,15 +445,32 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                 continue
             if task['state'] not in VERIFIED:
                 attempts_before=page_attempt_count(task)
+                current_identity=(task.get('chain_generation',0),task['page_count']+1,cursor_hash(task.get('cursor')))
+                continuation_identity=(recovery_continuation_identity if task['task_id']==recovery_task_id else None)
+                if continuation_identity is not None and tuple(continuation_identity)!=current_identity:
+                    recovery_continuation_identity=None
+                    continuation_identity=None
                 result = collect_task(store, api, task['task_id'], plan['study_start'], plan['study_end'],
                                       timezone=config['timezone'], page_size=config['page_size'],
-                                      should_stop=stopped, on_page=checkpoint, gate_should_stop=gate_stopped,policy=policy)
+                                      should_stop=stopped, on_page=checkpoint, gate_should_stop=gate_stopped,
+                                      policy=policy,recovery_continuation=continuation_identity)
+                wait_continuation=result.pop('_recovery_continuation',None)
+                if result['state']!='paused_access' and continuation_identity is not None:
+                    recovery_continuation_identity=None
                 if result['state'] in ('failed','paused_access'):
                     if result['state']=='paused_access' and result['reason'] in ('rate_limited_429','server_retry_wait','temporary_server'):
                         wait=store.conn.execute("SELECT * FROM access_waits WHERE run_id=? AND status='waiting' ORDER BY wait_id DESC LIMIT 1",(run_id,)).fetchone()
                         authorized=policy['automatic_temporary_wait_recovery'] is True and wait is not None and wait['automatic_authorized']==1
                         waited=wait_for_temporary(wait,authorized,user_paused=should_stop())
                         if waited=='recovered':
+                            continuation_page=tuple(wait_continuation.get('identity',())) if isinstance(wait_continuation,dict) else ()
+                            continuation_attempt=wait_continuation.get('attempt_id') if isinstance(wait_continuation,dict) else None
+                            if (recovery_task_id==task['task_id'] and wait is not None and
+                                    wait['task_id']==task['task_id'] and
+                                    wait['attempt_id']==continuation_attempt and
+                                    continuation_page==current_identity and
+                                    _recovery_page_was_consumed(store.conn,run_id,task['task_id'],current_identity[0],current_identity[1],current_identity[2])):
+                                recovery_continuation_identity=current_identity
                             continue
                         if waited in ('paused_manual','paused_budget'):
                             return finish(waited,'user_requested' if waited=='paused_manual' else budget_reason())

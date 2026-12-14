@@ -449,6 +449,10 @@ def _run_recovery_evidence_digest(conn, run_id):
             diagnostic=json.loads(detail[0]) if detail else {}
         except (TypeError,ValueError):
             diagnostic={}
+        # A proven pre-HTTP session lock conflict cannot change the saved task page.
+        # Excluding only this exact diagnostic keeps an existing page permit usable.
+        if error['task_id'] is None and error['kind']=='local_lock' and _session_lock_error(diagnostic):
+            continue
         row['diagnostic']={key:diagnostic.get(key) for key in ('stage','safe_error_kind','http_status','request_category','request_path','exception_class','field_path','error_type','response_bytes','content_type_class','http_attempt_count','search_http_attempt_count','refresh_http_attempt_count','login_http_attempt_count','phase','disposition','exception_chain','frames')}
         digest.update(json.dumps(row,sort_keys=True,separators=(',',':'),default=str).encode())
     for attempt in conn.execute('''SELECT attempt_id,task_id,page_number,chain_generation,attempt_number,cursor_hash,
@@ -513,6 +517,62 @@ def _recovery_page_was_consumed(conn, run_id, task_id, generation, page_number, 
     return False
 
 
+def _session_lock_error(diagnostic):
+    return (diagnostic.get('safe_error_kind')=='local_lock' and
+            diagnostic.get('stage')=='auth_session_lock' and
+            diagnostic.get('phase')=='session_lock' and
+            diagnostic.get('exception_class')=='FileLockBusyError' and
+            diagnostic.get('http_attempt_count')==0 and
+            diagnostic.get('search_http_attempt_count')==0 and
+            diagnostic.get('refresh_http_attempt_count')==0 and
+            diagnostic.get('login_http_attempt_count')==0 and
+            diagnostic.get('request_category') is None and
+            diagnostic.get('http_status') is None)
+
+
+def is_session_lock_error(diagnostic):
+    return isinstance(diagnostic,dict) and _session_lock_error(diagnostic)
+
+
+def _legacy_stream_consumed_for_error(conn, run_id, task, error, diagnostic):
+    """Recognize the historical StreamConsumed misclassification on one saved page."""
+    if (error['kind']!='local_lock' or diagnostic.get('safe_error_kind')!='local_lock' or
+            diagnostic.get('stage')!='search' or diagnostic.get('exception_class')!='StreamConsumed' or
+            diagnostic.get('phase')!='http_response' or diagnostic.get('http_status')!=200 or
+            diagnostic.get('request_category')!='search' or
+            diagnostic.get('request_path')!='/xrpc/app.bsky.feed.searchPosts' or
+            diagnostic.get('http_attempt_count')!=1 or diagnostic.get('search_http_attempt_count')!=1 or
+            diagnostic.get('login_http_attempt_count')!=0 or diagnostic.get('refresh_http_attempt_count')!=0 or
+            diagnostic.get('response_bytes')!=0):
+        return None
+    if not error['attempt_id']:
+        return None
+    attempt=conn.execute('SELECT * FROM request_attempts WHERE attempt_id=?',(error['attempt_id'],)).fetchone()
+    page_number=task['page_count']+1
+    generation=task.get('chain_generation',0)
+    digest=cursor_hash(task['cursor'])
+    if (not isinstance(task.get('cursor'),str) or not task['cursor'] or not attempt or
+            (attempt['run_id'],attempt['task_id'])!=(run_id,task['task_id']) or
+            attempt['request_category']!='search' or attempt['page_number']!=page_number or
+            attempt['chain_generation']!=generation or attempt['cursor_hash']!=digest or
+            attempt['outcome']!='failed' or attempt['error_kind']!='local_lock' or
+            attempt['exception_class']!='StreamConsumed' or attempt['http_status']!=200 or
+            attempt['http_attempt_count']!=1 or attempt['response_bytes']!=0 or
+            attempt['committed_page_id'] is not None):
+        return None
+    if _recovery_page_was_consumed(conn,run_id,task['task_id'],generation,page_number,digest):
+        return None
+    latest=conn.execute('''SELECT attempt_id FROM request_attempts WHERE run_id=? AND task_id=?
+        AND chain_generation=? AND page_number=? AND request_category='search'
+        ORDER BY started_at DESC,attempt_number DESC LIMIT 1''',
+        (run_id,task['task_id'],generation,page_number)).fetchone()
+    if not latest or latest['attempt_id']!=attempt['attempt_id']:
+        return None
+    return dict(source_type='historical_stream_consumed',source_attempt_id=attempt['attempt_id'],
+                source_error_id=error['error_id'],chain_generation=generation,page_number=page_number,
+                cursor_hash=digest,attempt_number=attempt['attempt_number'])
+
+
 def _recovery_approval_for_page(conn, task):
     page_number=task['page_count']+1
     for row in conn.execute('SELECT event_id,details_json FROM run_events WHERE run_id=? AND kind=? ORDER BY event_id DESC',
@@ -532,7 +592,7 @@ def _unresolved_recovery_source_for_page(conn, task):
     for error in conn.execute('''SELECT e.error_id,e.task_id,e.kind,e.created_at,e.attempt_id,d.diagnostic_json
         FROM errors e LEFT JOIN error_details d USING(error_id)
         WHERE e.run_id=? AND e.task_id=? ORDER BY e.error_id DESC''',(task['run_id'],task['task_id'])):
-        if error['error_id'] in resolved or error['kind']!='malformed_or_unknown_response':
+        if error['error_id'] in resolved or error['kind'] not in ('malformed_or_unknown_response','local_lock'):
             continue
         try:
             diagnostic=json.loads(error['diagnostic_json']) if error['diagnostic_json'] else {}
@@ -570,6 +630,8 @@ def _legacy_http200_for_error(run_id, task, error, diagnostic):
 
 def _recovery_attempt_for_error(conn, run_id, task, error, diagnostic):
     """Match one latest, unobserved ValueError to the exact uncommitted cursor."""
+    if error['kind']=='local_lock':
+        return _legacy_stream_consumed_for_error(conn,run_id,task,error,diagnostic)
     if error['kind']!='malformed_or_unknown_response':
         return None
     if not error['attempt_id']:
@@ -606,7 +668,7 @@ def _recovery_attempt_for_error(conn, run_id, task, error, diagnostic):
 
 
 def inspect_run_recovery(store_or_connection, run_id, access_status=None):
-    """Local-only preflight for retrying a task stopped by a search HTTP 200 error."""
+    """Local-only preflight for retrying a task stopped by a verified saved-page error."""
     conn=getattr(store_or_connection,'conn',store_or_connection)
     run_row=conn.execute('SELECT * FROM runs WHERE run_id=?',(run_id,)).fetchone()
     if not run_row:
@@ -624,6 +686,8 @@ def inspect_run_recovery(store_or_connection, run_id, access_status=None):
         blockers.append('global_access_status_not_checked')
     elif access_status.get('reason'):
         blockers.append('global_access_pause_active')
+    if access_status is not None and access_status.get('session_lock_available') is False:
+        blockers.append('session_lock_still_busy')
     resolved=_resolved_error_evidence(conn,run_id)
     errors=conn.execute('''SELECT e.error_id,e.task_id,e.kind,e.created_at,e.attempt_id,d.diagnostic_json
         FROM errors e LEFT JOIN error_details d USING(error_id) WHERE e.run_id=? ORDER BY e.error_id''',(run_id,)).fetchall()
@@ -639,7 +703,7 @@ def inspect_run_recovery(store_or_connection, run_id, access_status=None):
             continue
         if error['kind'] in DEFERRED_ERROR_KINDS:
             continue
-        if error['kind']!='malformed_or_unknown_response':
+        if error['kind'] not in ('malformed_or_unknown_response','local_lock'):
             blockers.append('unresolved_error_requires_review')
             continue
         task_row=conn.execute('SELECT * FROM tasks WHERE task_id=? AND run_id=?',(error['task_id'],run_id)).fetchone()
@@ -652,11 +716,12 @@ def inspect_run_recovery(store_or_connection, run_id, access_status=None):
         except (TypeError,ValueError):
             diagnostic={}
         source=_recovery_attempt_for_error(conn,run_id,task,error,diagnostic)
-        if task['state']!='failed' or task['reason']!='malformed_or_unknown_response' or source is None:
+        failed_source=(task['state']=='failed' and task['reason']==error['kind'])
+        if not failed_source or source is None:
             blockers.append('unresolved_error_requires_review')
             continue
         candidates.append({'task':task,'error':error,'source':source})
-    for task_row in conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND state='failed' AND reason='malformed_or_unknown_response'",(run_id,)):
+    for task_row in conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND state='failed' AND reason IN ('malformed_or_unknown_response','local_lock')",(run_id,)):
         task_id=task_row['task_id']
         if not any(candidate['task']['task_id']==task_id for candidate in candidates):
             blockers.append('failed_unknown_task_attempt_not_verified')
@@ -699,11 +764,15 @@ def inspect_run_recovery(store_or_connection, run_id, access_status=None):
     saved_pages=conn.execute('SELECT COUNT(*) FROM page_audit WHERE run_id=?',(run_id,)).fetchone()[0]
     if requests<saved_pages or metrics is None or metrics[0]!=requests:
         blockers.append('run_search_count_mismatch')
-    if run['state']!='failed' or run['reason']!='malformed_or_unknown_response':
+    failure_matches_target=(run['state']=='failed' and target is not None and (
+        run['reason']=='malformed_or_unknown_response' and target.get('source_type') in ('legacy_http200','unknown_zero_value_error') or
+        run['reason']=='local_lock' and target.get('source_type')=='historical_stream_consumed'))
+    if not failure_matches_target:
         blockers.append('run_failure_not_local_search_response')
     digest=_run_recovery_evidence_digest(conn,run_id)
     return {'run_id':run_id,'eligible':not blockers,'blockers':sorted(set(blockers)),
-            'target':target,'deferred_task_count':sum(1 for row in conn.execute("SELECT state,reason FROM tasks WHERE run_id=?",(run_id,)) if row['state']=='failed' and row['reason'] in DEFERRED_ERROR_KINDS),
+            'target':target,'recovery_mode':'saved_page_retry',
+            'deferred_task_count':sum(1 for row in conn.execute("SELECT state,reason FROM tasks WHERE run_id=?",(run_id,)) if row['state']=='failed' and row['reason'] in DEFERRED_ERROR_KINDS),
             'page_count':conn.execute('SELECT COUNT(*) FROM page_audit WHERE run_id=?',(run_id,)).fetchone()[0],
             'task_count':conn.execute('SELECT COUNT(*) FROM tasks WHERE run_id=?',(run_id,)).fetchone()[0],
             'evidence_digest':digest,'mode':'local_only_no_login_no_network'}
@@ -727,7 +796,7 @@ def approved_run_recovery(store_or_connection, run_id):
     if _recovery_page_was_consumed(conn,run_id,target['task_id'],target.get('chain_generation'),
                                    target.get('page_number'),target.get('cursor_hash')):
         return None
-    task=conn.execute('SELECT state,reason,page_count,cursor FROM tasks WHERE task_id=? AND run_id=?',(target['task_id'],run_id)).fetchone()
+    task=conn.execute('SELECT run_id,task_id,state,reason,page_count,cursor,chain_generation FROM tasks WHERE task_id=? AND run_id=?',(target['task_id'],run_id)).fetchone()
     if not task or task['state']!='partial' or task['reason'] not in (
             'resumed_after_recovery_preflight','paused_by_user','budget_exhausted'):
         return None
@@ -746,6 +815,20 @@ def approved_run_recovery(store_or_connection, run_id):
         legacy=_legacy_http200_for_error(run_id,dict(task),error,diagnostic) if error else None
         if (not legacy or target.get('source_attempt_id') is not None or
                 (legacy['page_number'],legacy['chain_generation'],legacy['cursor_hash']) !=
+                (target.get('page_number'),target.get('chain_generation'),target.get('cursor_hash'))):
+            return None
+    elif target.get('source_type')=='historical_stream_consumed':
+        error=conn.execute('''SELECT e.error_id,e.task_id,e.kind,e.attempt_id,d.diagnostic_json
+            FROM errors e LEFT JOIN error_details d USING(error_id)
+            WHERE e.error_id=? AND e.run_id=? AND e.task_id=?''',
+            (target.get('source_error_id'),run_id,target['task_id'])).fetchone()
+        try:
+            diagnostic=json.loads(error['diagnostic_json']) if error and error['diagnostic_json'] else {}
+        except (TypeError,ValueError):
+            diagnostic={}
+        source=_legacy_stream_consumed_for_error(conn,run_id,dict(task),error,diagnostic) if error else None
+        if (not source or source['source_attempt_id']!=target.get('source_attempt_id') or
+                (source['page_number'],source['chain_generation'],source['cursor_hash']) !=
                 (target.get('page_number'),target.get('chain_generation'),target.get('cursor_hash'))):
             return None
     else:

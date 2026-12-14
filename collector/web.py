@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from flask import Flask, abort, jsonify, render_template, request
 
-from .auth import atomic_json
+from .auth import FileLock, atomic_json
 from .planner import normalize_config, preview_plan
 
 
@@ -64,6 +64,12 @@ def create_app(root=None, api_factory=None):
         conn.execute('PRAGMA busy_timeout=5000')
         conn.execute('BEGIN')
         return conn
+
+    def session_lock_available():
+        try:
+            return not FileLock.is_locked(private / 'session.lock')
+        except Exception:
+            return False
 
     def network(value):
         mode = value.get('proxy_mode', 'environment')
@@ -228,10 +234,23 @@ def create_app(root=None, api_factory=None):
                     diagnostic = getattr(exc, 'diagnostic', safe_diagnostic('local_error', 'collection'))
                     state['error'] = diagnostic
                     kind = diagnostic['safe_error_kind']
-                    phase = 'paused_budget' if kind == 'local_budget_exhausted' or (kind == 'paused_by_user' and budget_hit()) else 'paused_manual' if kind == 'paused_by_user' else 'paused_access' if kind.startswith(('access_', 'rate_limited', 'server_wait', 'server_retry_wait')) else 'failed'
+                    from .recovery import is_session_lock_error
+                    if kind=='local_budget_exhausted' or (kind=='paused_by_user' and budget_hit()):
+                        phase='paused_budget'
+                    elif kind=='paused_by_user' or is_session_lock_error(diagnostic):
+                        phase='paused_manual'
+                    elif kind.startswith(('access_', 'rate_limited', 'server_wait', 'server_retry_wait')):
+                        phase='paused_access'
+                    else:
+                        phase='failed'
                     with store.conn:
                         store.conn.execute('UPDATE runs SET state=?,reason=? WHERE run_id=?', (phase, kind, run_id))
-                        store.conn.execute('INSERT INTO errors(run_id,task_id,kind,created_at) VALUES(?,NULL,?,?)', (run_id,kind,datetime.now(timezone.utc).isoformat()))
+                        if not collecting and kind in ('paused_by_user','local_budget_exhausted'):
+                            # A control event before search must not invalidate an unused page permit.
+                            store.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                                               (run_id,kind,datetime.now(timezone.utc).isoformat(),'{}'))
+                        else:
+                            store.record_error(run_id,None,kind,diagnostic)
                         if not collecting:
                             store.conn.execute('UPDATE run_control SET active_seconds=? WHERE run_id=?', (base_active+time.monotonic()-auth_started,run_id))
                         if not collecting and api is not None:
@@ -243,7 +262,8 @@ def create_app(root=None, api_factory=None):
                         api.close()
         except Exception as exc:
             # Lock acquisition failure must never write through an unlocked connection.
-            state['error'] = getattr(exc, 'diagnostic', safe_diagnostic('local_lock', 'open_project'))
+            diagnostic=getattr(exc,'diagnostic',None)
+            state['error']=diagnostic if isinstance(diagnostic,dict) else safe_diagnostic('local_error','open_project',exception_class=type(exc).__name__)
 
     @app.post('/api/projects/<identity>/start')
     def start(identity):
@@ -267,7 +287,7 @@ def create_app(root=None, api_factory=None):
                     run_id = initialize_run(store, config)
                 else:
                     row = store.conn.execute('SELECT r.state,r.reason,c.config_json FROM runs r JOIN run_control c USING(run_id) WHERE r.run_id=?', (run_id,)).fetchone()
-                    same_run_recovery = row is not None and row['state']=='failed' and row['reason']=='malformed_or_unknown_response'
+                    same_run_recovery = row is not None and row['state']=='failed' and row['reason'] in ('malformed_or_unknown_response','local_lock')
                     if row is None or (row['state'] not in ('pending', 'paused_manual', 'paused_budget', 'running', 'stopped', 'paused_access') and not (row['state'] == 'failed' and row['reason'] == 'authentication_401') and not same_run_recovery):
                         abort(409, '本运行不可自动继续，请复核错误或覆盖状态')
                     legacy = store.conn.execute("SELECT COUNT(*) FROM tasks WHERE run_id=? AND state='incomplete' AND reason IN ('nonmonotonic_declared_time','nonmonotonic_declared_time_across_pages')", (run_id,)).fetchone()[0]
@@ -284,9 +304,11 @@ def create_app(root=None, api_factory=None):
                     if same_run_recovery:
                         from .api import NetworkGate
                         from .recovery import prepare_run_recovery
+                        access_status=NetworkGate(private/'access.local.json').status()
+                        access_status['session_lock_available']=session_lock_available()
                         try:
                             prepare_run_recovery(store,run_id,confirmed=True,
-                                access_status=NetworkGate(private/'access.local.json').status())
+                                access_status=access_status)
                         except ValueError as exc:
                             abort(409,'本地原运行恢复预检未通过：'+str(exc))
                 policy_row=store.conn.execute('SELECT policy_json FROM run_control WHERE run_id=?',(run_id,)).fetchone()
@@ -315,7 +337,9 @@ def create_app(root=None, api_factory=None):
             if not run:
                 abort(404,'未知运行ID')
             access=NetworkGate(private/'access.local.json')
-            result=inspect_run_recovery(conn,run_id,access_status=access.status())
+            access_status=access.status()
+            access_status['session_lock_available']=session_lock_available()
+            result=inspect_run_recovery(conn,run_id,access_status=access_status)
             plan_blockers=_run_frozen_plan_blockers(conn,run_id)
             counts={row['state']:row['n'] for row in conn.execute(
                 "SELECT state,COUNT(*) n FROM tasks WHERE run_id=? GROUP BY state",(run_id,))}

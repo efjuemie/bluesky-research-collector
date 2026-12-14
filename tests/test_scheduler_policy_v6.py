@@ -1,8 +1,11 @@
+import hashlib
 import json
 
 from collector.api import CollectorError, NetworkGate
+from collector.parser import normalize_post
+from collector.recovery import prepare_run_recovery
 from collector.scheduler import initialize_run, run_collection, snapshot
-from collector.storage import Store
+from collector.storage import Store, cursor_hash
 from collector.worker import DEFAULT_RUN_POLICY
 
 
@@ -252,3 +255,73 @@ def test_pause_during_opted_in_503_wait_cancels_before_next_request(tmp_path):
     assert result['state']=='paused_manual'
     assert calls==1
     assert wait==('cancelled','paused_manual')
+
+
+def test_recovery_permit_continues_after_same_page_429_wait_in_process(tmp_path):
+    fake=FakeClock()
+    with Store(tmp_path/'recovery-wait.sqlite') as store:
+        run=initialize_run(store,{'start_date':'2026-11-04','end_date':'2026-11-04','keywords':['fixture'],
+                                  'max_search_requests':50,'max_runtime_minutes':30})
+        task=store.conn.execute('SELECT task_id FROM tasks WHERE run_id=?',(run,)).fetchone()[0]
+        first={'uri':'at://did:plc:fixture/app.bsky.feed.post/p1','cid':'cid1',
+               'author':{'did':'did:plc:fixture'},
+               'record':{'text':'saved page','createdAt':'2026-11-04T07:00:00Z'},
+               'indexedAt':'2026-11-04T07:01:00Z'}
+        record=normalize_post(first,'2026-11-04T05:00:00Z','2026-11-05T05:00:00Z')
+        saved_cursor='opaque-saved-cursor'
+        fingerprint=hashlib.sha256(first['uri'].encode()).hexdigest()
+        store.record_page(task,[record],saved_cursor,2,fingerprint,raw_posts=[first])
+        failed_attempt=store.begin_attempt(task,'historical-unobserved-attempt')
+        store.update_attempt(failed_attempt['attempt_id'],'failed',error_kind='malformed_or_unknown_response',
+                             exception_class='ValueError',http_attempt_count=0,response_bytes=0)
+        store.set_state(task,'failed','malformed_or_unknown_response')
+        with store.conn:
+            store.conn.execute("UPDATE runs SET state='failed',reason='malformed_or_unknown_response',search_requests=2 WHERE run_id=?",(run,))
+            store.conn.execute('UPDATE request_metrics SET logical_search_calls=2,probe_search_calls=1,pagination_search_calls=1 WHERE run_id=?',(run,))
+        store.record_error(run,task,'malformed_or_unknown_response',{
+            'stage':'search','safe_error_kind':'malformed_or_unknown_response','http_status':None,
+            'request_category':'search','request_host':'api.bsky.app',
+            'request_path':'/xrpc/app.bsky.feed.searchPosts','exception_class':'ValueError',
+            'response_bytes':0,'http_attempt_count':0},attempt_id=failed_attempt['attempt_id'])
+        set_auto_wait(store,run)
+        prepare_run_recovery(store,run,confirmed=True,access_status={})
+
+        deadline=fake.wall+0.2
+        diagnostic={'stage':'search','safe_error_kind':'rate_limited_429','http_status':429,
+                    'request_category':'search','request_path':'/xrpc/app.bsky.feed.searchPosts',
+                    'wait_until_epoch':deadline,'retry_allowed':False}
+        class Gate:
+            def __init__(self):
+                self.state={}
+                self.counters={'http':0,'login':0,'refresh':0,'search':0,'other':0,'failed':0}
+            def status(self): return dict(self.state)
+            def recover_temporary_wait(self,store,wait_id,authorized,**kwargs):
+                wait=store.conn.execute('SELECT deadline_utc,status FROM access_waits WHERE wait_id=?',(wait_id,)).fetchone()
+                if not authorized or wait['status']!='waiting' or fake.wall<wait['deadline_utc']:
+                    return False
+                store.finish_access_wait(wait_id,'finished','retry_pending')
+                self.state={}
+                return True
+        class API:
+            def __init__(self): self.guard=Gate(); self.calls=[]
+            def search(self,params):
+                self.calls.append(dict(params))
+                if len(self.calls)==1:
+                    self.guard.state={'reason':'rate_limited_429','until':deadline}
+                    raise CollectorError('rate_limited_429',diagnostic)
+                self.guard.state={}
+                second={'uri':'at://did:plc:fixture/app.bsky.feed.post/p2','cid':'cid2',
+                        'author':{'did':'did:plc:fixture'},
+                        'record':{'text':'retried page','createdAt':'2026-11-04T06:00:00Z'},
+                        'indexedAt':'2026-11-04T06:01:00Z'}
+                return {'posts':[second],'hitsTotal':2}
+        api=API()
+        result=run_collection(store,api,run,clock=fake.clock,sleep=fake.sleep,wall=fake.wall_time)
+        attempts=store.conn.execute('SELECT page_number,attempt_number,cursor_hash FROM request_attempts WHERE task_id=? AND page_number=2 ORDER BY attempt_number',(task,)).fetchall()
+        wait=store.conn.execute('SELECT status,outcome,attempt_id FROM access_waits WHERE run_id=?',(run,)).fetchone()
+        assert result['state']=='completed_reported'
+        assert len(api.calls)==2 and all(call['cursor']==saved_cursor for call in api.calls)
+        assert [tuple(row) for row in attempts]==[(2,1,cursor_hash(saved_cursor)),(2,2,cursor_hash(saved_cursor)),(2,3,cursor_hash(saved_cursor))]
+        assert (wait['status'],wait['outcome'])==('finished','retry_pending')
+        consumed=json.loads(store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='same_run_recovery_attempt_started'",(run,)).fetchone()[0])
+        assert consumed['attempt_id']==wait['attempt_id']

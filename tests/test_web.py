@@ -194,6 +194,10 @@ def test_controls_must_match_active_project_and_run(web):
     assert client.post('/api/control',json={'action':'pause','project_id':p['id'],'run_id':run},headers=headers).status_code==200
     app.extensions['collector_state']['thread'].join(3)
     assert client.get('/api/projects/'+p['id']+'/status',headers=headers).json['snapshot']['state']=='paused_manual'
+    from collector.storage import Store
+    with Store(root/'projects'/'web'/p['id']/'research.sqlite3') as store:
+        assert store.conn.execute('SELECT COUNT(*) FROM errors WHERE run_id=?',(run,)).fetchone()[0]==0
+        assert store.conn.execute("SELECT 1 FROM run_events WHERE run_id=? AND kind='paused_by_user'",(run,)).fetchone()
 
 
 def test_window_quality_uses_flags_not_body_and_hides_cursor(tmp_path):
