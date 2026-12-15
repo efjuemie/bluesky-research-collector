@@ -146,6 +146,11 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
     for budget in (max_search_requests,max_unique_posts,max_runtime_minutes):
         if budget is not None and budget <= 0:
             raise ValueError('预算须为正数或null')
+    if max_unique_posts is not None:
+        if store.merge_mode == 'deferred':
+            raise ValueError('启用独立有效数量预算时须使用实时归并')
+        store.drain_pending()
+        store.enable_valid_count_cache(store.task(task_id)['run_id'])
     task = store.task(task_id)
     if task['state'] in TERMINAL:
         return task
@@ -413,15 +418,15 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
         if previous_last_time and valid_times and declared_time_key(previous_last_time)<declared_time_key(valid_times[0][1]):
             prior=store.conn.execute('SELECT a.page_id FROM page_audit a JOIN page_time_bounds b USING(page_id) WHERE a.task_id=? AND b.last_created_at IS NOT NULL ORDER BY a.page_id DESC LIMIT 1',(task_id,)).fetchone()
             warn('nonmonotonic_declared_time_across_pages',index=valid_times[0][0],previous_page=prior[0] if prior else None)
-        meaningful_uris={record['post_uri'] for record in records if isinstance(record.get('post_uri'),str) and record['post_uri']}
-        has_task_new=any(not store.conn.execute('SELECT 1 FROM post_hits WHERE task_id=? AND post_uri=?',(task_id,uri)).fetchone() for uri in meaningful_uris)
-        stagnant=stagnant+1 if not has_task_new else 0
-        if stagnant>=2 and cursor:
-            anomaly=anomaly or 'no_task_new_uris'
+        if stagnant and cursor:
+            meaningful_uris={record['post_uri'] for record in records if isinstance(record.get('post_uri'),str) and record['post_uri']}
+            if not meaningful_uris-store.known_task_uris(task_id,meaningful_uris):
+                anomaly=anomaly or 'no_task_new_uris'
         if isinstance(fallback,dict) and fallback.get('disposition')=='fallback_recovered':
             warn('sdk_fallback_recovered')
         task_new,_=store.record_page(task_id,records,cursor,hits,fingerprint,time.monotonic()-started,anomaly,
                                      raw_posts=posts,warnings=list(warnings.values()),attempt_id=attempt_id,quarantine=quarantine)
+        stagnant=stagnant+1 if task_new==0 else 0
         committed += 1
         on_page()
         if valid_times:
@@ -444,7 +449,7 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
 
 
 def finish_task(store, task_id):
-    count = store.conn.execute('SELECT count(*) FROM post_hits WHERE task_id=?',(task_id,)).fetchone()[0]
+    count = store.task_hit_count(task_id)
     totals = [r[0] for r in store.conn.execute('SELECT hits_total FROM page_audit WHERE task_id=? ORDER BY page_id',(task_id,))]
     if all(v == 0 for v in totals) and count == 0:
         state,reason = 'empty_reported',None

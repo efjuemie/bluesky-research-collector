@@ -62,7 +62,11 @@ def _critical_date(task, timezone_name):
 
 
 def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=None,
-                   start=None, end=None, valid_only=True, text_only=False, excel_safe=True):
+                   start=None, end=None, valid_only=True, text_only=False, excel_safe=True, cancel=None):
+    def check_cancel():
+        if cancel and cancel():
+            raise ValueError('导出已取消')
+    check_cancel()
     formats=tuple(dict.fromkeys(formats))
     if not formats or any(x not in ('csv','xlsx') for x in formats):
         raise ValueError('formats须为csv、xlsx或两者')
@@ -85,10 +89,14 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
         conn=sqlite3.connect(db_path.as_uri()+'?mode=ro',uri=True)
         conn.row_factory=sqlite3.Row
         conn.execute('PRAGMA busy_timeout=5000')
+        if cancel:
+            conn.set_progress_handler(lambda: int(cancel()), 10000)
         conn.execute('BEGIN')
-        conn.execute('SELECT COUNT(*) FROM posts').fetchone()
+        conn.execute('SELECT 1 FROM posts LIMIT 1').fetchone()
         snapshot_at=datetime.now(timezone.utc).isoformat()
         tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'pending_pages' in tables and conn.execute('SELECT 1 FROM pending_pages LIMIT 1').fetchone():
+            raise ValueError('项目有待归并页，请完成归并后再导出')
         def table_columns(table):
             if table not in tables:
                 return set()
@@ -125,38 +133,50 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
         conn.execute('CREATE TEMP TABLE selected_sources AS SELECT h.*,t.keyword_id FROM post_hits h JOIN source_tasks t USING(task_id)')
         conn.execute('CREATE INDEX temp.selected_source_uri ON selected_sources(post_uri)')
         quality='q.valid,q.text_valid' if 'post_run_quality' in tables else 'p.valid,p.text_valid'
-        qjoin=' JOIN post_run_quality q ON q.post_uri=h.post_uri AND q.run_id=h.run_id' if 'post_run_quality' in tables else ''
-        conn.execute('CREATE TEMP TABLE selected_quality AS SELECT h.post_uri,MAX(%s) valid,MAX(%s) text_valid FROM selected_sources h JOIN posts p USING(post_uri)%s GROUP BY h.post_uri'%(quality.split(',')[0],quality.split(',')[1],qjoin))
+        qjoin=' JOIN post_run_quality q ON q.post_uri=h.post_uri AND q.run_id=h.run_id' if 'post_run_quality' in tables else ' JOIN posts p USING(post_uri)'
+        conn.execute('CREATE TEMP TABLE selected_quality AS SELECT h.post_uri,MAX(%s) valid,MAX(%s) text_valid FROM selected_sources h%s GROUP BY h.post_uri'%(quality.split(',')[0],quality.split(',')[1],qjoin))
         valid_filter=' AND q.valid=1' if valid_only else ''
+        if low or high:
+            valid_filter+=' AND export_in_range(p.created_at_utc)'
         if text_only:
             valid_filter+=' AND q.text_valid=1'
-        conn.execute('CREATE TEMP TABLE selected_posts AS SELECT p.*,q.valid selected_valid,q.text_valid selected_text_valid FROM posts p JOIN selected_quality q USING(post_uri) WHERE export_in_range(p.created_at_utc)'+valid_filter)
+        conn.execute('CREATE TEMP TABLE selected_posts AS SELECT p.post_uri,p.author_did,p.created_at_utc,q.valid selected_valid,q.text_valid selected_text_valid FROM posts p JOIN selected_quality q USING(post_uri) WHERE 1'+valid_filter)
         conn.execute('CREATE UNIQUE INDEX temp.selected_post_uri ON selected_posts(post_uri)')
         conn.execute('INSERT INTO selected_tasks SELECT t.* FROM source_tasks t WHERE NOT EXISTS(SELECT 1 FROM selected_tasks s WHERE s.task_id=t.task_id) AND EXISTS(SELECT 1 FROM selected_sources h JOIN selected_posts p USING(post_uri) WHERE h.task_id=t.task_id)')
         conn.execute('CREATE TEMP TABLE selected_links AS SELECT h.post_uri,h.keyword_id,k.q,MIN(h.run_id) first_run,MAX(h.run_id) last_run,COUNT(*) source_count FROM selected_sources h JOIN selected_posts p USING(post_uri) JOIN keywords k USING(keyword_id) GROUP BY h.post_uri,h.keyword_id')
         conn.execute('CREATE INDEX temp.selected_links_uri ON selected_links(post_uri,keyword_id)')
+        conn.execute('CREATE INDEX temp.links_keyword ON selected_links(keyword_id,post_uri)')
         def rows(sql,args=()):
             return (dict(row) for row in conn.execute(sql,args))
         def posts(keyword_id=None):
-            sql='SELECT p.* FROM selected_posts p'
+            sql='SELECT p.*,b.data_json FROM selected_posts p JOIN posts b USING(post_uri)'
             args=()
             if keyword_id is not None:
                 sql+=' JOIN selected_links l USING(post_uri) WHERE l.keyword_id=?';args=(keyword_id,)
-            for row in conn.execute(sql+' ORDER BY p.post_uri',args):
-                data=json.loads(row['data_json'])
-                links=list(conn.execute('SELECT * FROM selected_links WHERE post_uri=? ORDER BY keyword_id',(row['post_uri'],)))
-                data.update(valid=row['selected_valid'],text_valid=row['selected_text_valid'],
-                            topic_review_status=data.get('topic_review_status') or 'unreviewed',
-                            keyword_ids_json=json.dumps([x['keyword_id'] for x in links],ensure_ascii=False),
-                            matched_keywords_json=json.dumps([x['q'] for x in links],ensure_ascii=False),
-                            keyword_count=len(links),source_count=sum(x['source_count'] for x in links))
-                if keyword_id is not None:
-                    data['query_keyword']=next(x['q'] for x in links if x['keyword_id']==keyword_id)
-                yield data
+            order='l.post_uri' if keyword_id is not None else 'p.post_uri'
+            cursor=conn.execute(sql+' ORDER BY '+order,args)
+            while batch:=cursor.fetchmany(100):
+                grouped={}
+                placeholders=','.join('?' for _ in batch)
+                for link in conn.execute('SELECT post_uri,keyword_id,q,source_count FROM selected_links WHERE post_uri IN ('+placeholders+') ORDER BY post_uri,keyword_id',
+                                         [row['post_uri'] for row in batch]):
+                    grouped.setdefault(link['post_uri'],[]).append(link)
+                for row in batch:
+                    data=json.loads(row['data_json'])
+                    links=grouped[row['post_uri']]
+                    data.update(valid=row['selected_valid'],text_valid=row['selected_text_valid'],
+                                topic_review_status=data.get('topic_review_status') or 'unreviewed',
+                                keyword_ids_json=json.dumps([x['keyword_id'] for x in links],ensure_ascii=False),
+                                matched_keywords_json=json.dumps([x['q'] for x in links],ensure_ascii=False),
+                                keyword_count=len(links),source_count=sum(x['source_count'] for x in links))
+                    if keyword_id is not None:
+                        data['query_keyword']=next(x['q'] for x in links if x['keyword_id']==keyword_id)
+                    yield data
         def checksum(relative, count, fields, **extra):
             digest=hashlib.sha256()
             with (temporary/relative).open('rb') as stream:
                 for block in iter(lambda:stream.read(1024*1024),b''):
+                    check_cancel()
                     digest.update(block)
             files[relative]=dict(rows=count,sha256=digest.hexdigest(),columns=fields,**extra)
         def write(base,fields,iterator):
@@ -197,6 +217,7 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
             count=0
             try:
                 for row in iterator:
+                    check_cancel()
                     values=[row.get(field) for field in fields];count+=1
                     if csv_stream:
                         writer.writerow([safe_cell(v) for v in values] if excel_safe else values)
@@ -226,7 +247,20 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
                 checksum(relative_csv,count,fields)
             if 'xlsx' in formats:
                 checksum(relative_xlsx,count,fields,sheets=sheet_counts)
-        write('posts',POST_FIELDS,posts())
+        field_counts={field:0 for field in POST_FIELDS};quality_counts={};daily={}
+        count=0
+        def counted_posts():
+            nonlocal count
+            for data in posts():
+                count+=1
+                for field in POST_FIELDS:
+                    if data.get(field) is not None:
+                        field_counts[field]+=1
+                quality=data.get('time_quality') or 'unknown';quality_counts[quality]=quality_counts.get(quality,0)+1
+                date=(data.get('created_at_local') or data.get('created_at_utc') or 'unknown')[:10]
+                daily[date]=daily.get(date,0)+1
+                yield data
+        write('posts',POST_FIELDS,counted_posts())
         write('post_keywords',['post_uri','keyword_id','q','first_run','last_run','source_count'],rows('SELECT * FROM selected_links ORDER BY post_uri,keyword_id'))
         keyword_map={}
         for keyword in conn.execute('SELECT DISTINCT k.* FROM keywords k JOIN selected_tasks t USING(keyword_id) ORDER BY keyword_id'):
@@ -276,19 +310,9 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
             if 'page_audit' in tables:
                 page_select=','.join('a.'+name if name in page_columns else 'NULL AS '+name for name in page_names)
                 page_order=','.join('a.'+name for name in ('task_id','chain_generation','page_number') if name in page_columns) or '1'
-                page_map={}
-                for page in conn.execute('SELECT '+page_select+' FROM page_audit a JOIN selected_tasks t USING(task_id) ORDER BY '+page_order):
-                    page_map.setdefault(page['task_id'],[]).append(dict(page))
-            else:
-                page_map={}
+                page_sql='SELECT '+page_select+' FROM page_audit a WHERE a.task_id=? ORDER BY '+page_order
             if 'run_events' in tables and 'page_id' in page_columns:
                 from .recovery import DECLARED_ORDER, declared_time_review_approved
-                for task_id,pages in page_map.items():
-                    for page in pages:
-                        if page.get('anomaly') in DECLARED_ORDER and declared_time_review_approved(conn,task_id,page['page_id']):
-                            # Classification uses the same exact approval digest as storage;
-                            # the separate page_audit export retains the original anomaly.
-                            page['anomaly']=None
             task_select='SELECT t.*,'+local_date+' local_date FROM selected_tasks t'+plan_join+' ORDER BY t.run_id,t.since,t.keyword_id'
             for row in conn.execute(task_select):
                 task=dict(row)
@@ -297,7 +321,13 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
                 task['cursor_hash']=_cursor_hash(cursor)
                 task.pop('cursor',None)
                 actual=actual_counts.get(task['task_id'],0)
-                pages=page_map.get(task['task_id'],[])
+                task_id=task['task_id']
+                pages=[dict(p) for p in conn.execute(page_sql,(task_id,))] if page_columns else []
+                if 'run_events' in tables and 'page_id' in page_columns:
+                    for page in pages:
+                        if page.get('anomaly') in DECLARED_ORDER and declared_time_review_approved(conn,task_id,page['page_id']):
+                            # Only the classification view applies the approval.
+                            page['anomaly']=None
                 quarantine_count=quarantined_counts.get(task['task_id'])
                 if quarantine_count is None:
                     quarantine_count=sum(page.get('quarantined_count') or 0 for page in pages)
@@ -521,17 +551,7 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
             LEFT JOIN selected_links l USING(keyword_id) LEFT JOIN selected_posts p USING(post_uri)
             GROUP BY k.keyword_id,k.q ORDER BY k.keyword_id"""
         write('keyword_summary',['keyword_id','q','unique_posts','sources','authors','overlap_posts','returned_with_duplicates','global_new_received','reported_finished_windows'],rows(summary_sql))
-        write('daily_keyword_counts',['keyword_id','q','local_date','unique_posts'],rows("SELECT l.keyword_id,l.q,SUBSTR(COALESCE(json_extract(p.data_json,'$.created_at_local'),p.created_at_utc,'unknown'),1,10) local_date,COUNT(*) unique_posts FROM selected_links l JOIN selected_posts p USING(post_uri) GROUP BY l.keyword_id,l.q,local_date ORDER BY local_date,l.keyword_id"))
-        field_counts={field:0 for field in POST_FIELDS};quality_counts={};daily={}
-        count=0
-        for data in posts():
-            count+=1
-            for field in POST_FIELDS:
-                if data.get(field) is not None:
-                    field_counts[field]+=1
-            quality=data.get('time_quality') or 'unknown';quality_counts[quality]=quality_counts.get(quality,0)+1
-            date=(data.get('created_at_local') or data.get('created_at_utc') or 'unknown')[:10]
-            daily[date]=daily.get(date,0)+1
+        write('daily_keyword_counts',['keyword_id','q','local_date','unique_posts'],rows("SELECT l.keyword_id,l.q,SUBSTR(COALESCE(json_extract(b.data_json,'$.created_at_local'),p.created_at_utc,'unknown'),1,10) local_date,COUNT(*) unique_posts FROM selected_links l JOIN selected_posts p USING(post_uri) JOIN posts b USING(post_uri) GROUP BY l.keyword_id,l.q,local_date ORDER BY local_date,l.keyword_id"))
         write('field_coverage',['field','non_null','rows','fraction'],(dict(field=key,non_null=value,rows=count,fraction=value/count if count else None) for key,value in field_counts.items()))
         write('time_quality',['time_quality','unique_posts'],(dict(time_quality=k,unique_posts=v) for k,v in sorted(quality_counts.items())))
         write('daily_counts',['local_date','unique_posts','coverage_note'],(dict(local_date=k,unique_posts=v,coverage_note='实际返回；缺失区间不补零，见daily_coverage') for k,v in sorted(daily.items())))
@@ -644,12 +664,15 @@ def export_project(db_path, output_dir, formats=('csv',), run_id=None, keywords=
         conn.rollback()
         if output_dir.exists():
             raise FileExistsError('导出目录已存在')
+        check_cancel()
         os.rename(temporary,output_dir)
         return manifest
-    except BaseException:
+    except BaseException as exc:
         if long_stream:
             long_stream.close()
         shutil.rmtree(temporary,ignore_errors=True)
+        if isinstance(exc, sqlite3.OperationalError):
+            check_cancel()
         raise
     finally:
         if conn:

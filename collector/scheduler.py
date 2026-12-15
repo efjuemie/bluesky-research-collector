@@ -1,10 +1,11 @@
 """Single-worker durable coordination; callers own login and explicit authorization."""
 import json
+import sqlite3
 import time
 
 from .parser import parse_time
 from .planner import normalize_config, preview_plan, split_window, positive, research_phase
-from .storage import cursor_hash, now
+from .storage import cursor_hash, now, merge_status
 from .worker import DEFAULT_RUN_POLICY, collect_task, normalize_run_policy
 
 VERIFIED = {'complete_reported', 'empty_reported'}
@@ -84,7 +85,7 @@ def _covered_seconds(tasks, predicate, start, end):
     return sum((last-first).total_seconds() for first, last in merged)
 
 
-def snapshot(store_or_connection, run_id):
+def snapshot(store_or_connection, run_id, exact=True):
     conn = getattr(store_or_connection, 'conn', store_or_connection)
     run = conn.execute('SELECT * FROM runs WHERE run_id=?', (run_id,)).fetchone()
     if not run:
@@ -120,13 +121,23 @@ def snapshot(store_or_connection, run_id):
         total += duration
         verified += seconds
     execution = sum(day['execution_seconds'] for day in days)
-    counts = dict(conn.execute('''SELECT COUNT(*) unique_posts,COALESCE(SUM(q.valid),0) valid_posts,
-        COALESCE(SUM(q.text_valid),0) text_valid_posts,COUNT(DISTINCT p.author_did) authors
-        FROM posts p JOIN post_run_quality q USING(post_uri) WHERE q.run_id=?''', (run_id,)).fetchone())
-    counts['returned'] = conn.execute('SELECT COALESCE(SUM(returned_count),0) FROM page_audit WHERE run_id=?', (run_id,)).fetchone()[0]
-    counts['associations'] = conn.execute('SELECT COUNT(*) FROM (SELECT DISTINCT h.post_uri,t.keyword_id FROM post_hits h JOIN tasks t USING(task_id) WHERE h.run_id=?)', (run_id,)).fetchone()[0]
-    counts['project_unique_posts'] = conn.execute('SELECT COUNT(*) FROM posts').fetchone()[0]
-    counts['duplicate_fraction'] = (counts['returned']-counts['unique_posts'])/counts['returned'] if counts['returned'] else None
+    merge=merge_status(conn,run_id,lightweight=not exact)
+    counts={'returned':merge['returned']}
+    if not exact or merge['pending_pages']:
+        for key in ('unique_posts','valid_posts','text_valid_posts','authors','associations','duplicate_fraction'):
+            counts[key]=None
+    else:
+        counts.update(dict(conn.execute('''SELECT COUNT(*) unique_posts,COALESCE(SUM(q.valid),0) valid_posts,
+            COALESCE(SUM(q.text_valid),0) text_valid_posts FROM post_run_quality q WHERE q.run_id=?''', (run_id,)).fetchone()))
+        counts['authors']=(conn.execute('''SELECT COUNT(DISTINCT p.author_did) FROM posts p
+            JOIN post_run_quality q USING(post_uri) WHERE q.run_id=?''',(run_id,)).fetchone()[0]
+            if not merge['project_pending_pages'] else None)
+        counts['associations'] = conn.execute('SELECT COUNT(*) FROM (SELECT DISTINCT h.post_uri,t.keyword_id FROM post_hits h JOIN tasks t USING(task_id) WHERE h.run_id=?)', (run_id,)).fetchone()[0]
+        counts['duplicate_fraction'] = (counts['returned']-counts['unique_posts'])/counts['returned'] if counts['returned'] else None
+    if not exact or merge['project_pending_pages']:
+        counts['project_unique_posts']=None
+    else:
+        counts['project_unique_posts'] = conn.execute('SELECT COUNT(*) FROM posts').fetchone()[0]
     metrics = conn.execute('SELECT * FROM request_metrics WHERE run_id=?', (run_id,)).fetchone()
     current = next((dict(t) for t in leaves if t['state'] in ('running','partial','paused_budget','paused_manual','window_deferred')), None)
     if current is not None:
@@ -148,6 +159,7 @@ def snapshot(store_or_connection, run_id):
                         known_event_counts=events if scanned else None,
                         evidence='complete_scan' if scanned == page_total and page_total else 'partial_scan' if scanned else warnings['evidence'])
     return {'run_id': run_id, 'state': run['state'], 'reason': run['reason'], 'started_at': run['started_at'],
+            'merge':merge,
             'counts': counts, 'metrics': dict(metrics) if metrics else {}, 'active_seconds': control['active_seconds'] if control else 0,
             'daily_coverage': days, 'total_seconds': total, 'execution_seconds': execution,
             'execution_fraction': execution/total if total else 0,
@@ -163,12 +175,21 @@ def snapshot(store_or_connection, run_id):
             'validated_max_hits': json.loads(control['config_json']).get('validated_max_hits') if control else None}
 
 
-def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambda state:None,
-                   clock=time.monotonic, sleep=time.sleep, wall=time.time):
+def run_collection(store, api, run_id, should_stop=lambda:False, on_update=None,
+                   clock=time.monotonic, sleep=time.sleep, wall=time.time, return_snapshot=True):
     control = store.conn.execute('SELECT * FROM run_control WHERE run_id=?', (run_id,)).fetchone()
     if not control:
         raise ValueError('该运行无正式计划；不能把预实验静默转换为正式项目')
     config = normalize_config(json.loads(control['config_json']))
+    if store.merge_mode not in ('realtime','deferred') or store.merge_trigger not in ('manual','paused','idle'):
+        raise ValueError('未知归并设置')
+    if store.merge_mode=='deferred' and config['max_unique_posts'] is not None:
+        raise ValueError('启用独立有效数量预算时须使用实时归并')
+    if store.merge_mode=='realtime':
+        while not should_stop() and store.materialize_pending(5):
+            pass
+    if config['max_unique_posts'] is not None:
+        store.enable_valid_count_cache(run_id)
     plan = preview_plan(config)
     initial_run=store.conn.execute('SELECT state FROM runs WHERE run_id=?',(run_id,)).fetchone()
     initial_state=initial_run[0] if initial_run else None
@@ -187,6 +208,7 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
     started, base_active = clock(), control['active_seconds']
     prior_counters = dict(http=0,login=0,refresh=0,failed=0)
     last_emitted = [None]
+    last_merge = [clock()]
     guard = getattr(api, 'guard', None)
     def dense(task):
         hits = task['hits_first']
@@ -211,9 +233,9 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
             return 'max_runtime_minutes'
         return None
     def stopped():
-        return should_stop() or budget_reason() is not None
+        return store.last_materialization_error is not None or should_stop() or budget_reason() is not None
     def gate_stopped():
-        return should_stop() or budget_reason(include_search=False) is not None
+        return store.last_materialization_error is not None or should_stop() or budget_reason(include_search=False) is not None
     def checkpoint(force=False):
         counters = getattr(guard, 'counters', {})
         with store.conn:
@@ -223,7 +245,13 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                 increment = max(0, value-prior_counters[category])
                 store.conn.execute('UPDATE request_metrics SET '+field+'='+field+'+? WHERE run_id=?', (increment,run_id))
                 prior_counters[category] = value
-        if force or last_emitted[0] is None or clock()-last_emitted[0] >= 2:
+        if store.merge_mode=='deferred' and store.merge_trigger=='idle' and not store.last_materialization_error and clock()-last_merge[0]>=30:
+            try:
+                store.materialize_pending(1)
+            except (sqlite3.Error,OSError) as exc:
+                store.last_materialization_error=type(exc).__name__
+            last_merge[0]=clock()
+        if on_update is not None and (force or last_emitted[0] is None or clock()-last_emitted[0] >= 2):
             on_update(snapshot(store, run_id))
             last_emitted[0] = clock()
     def event(kind, task_id, reason=None, category=None):
@@ -277,10 +305,17 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
             return 'consecutive_local_window_failures'
         return None
     def finish(state, reason=None):
+        if store.last_materialization_error:
+            state,reason='paused_manual','materialization_failed'
         with store.conn:
             store.conn.execute('UPDATE runs SET state=?,reason=? WHERE run_id=?', (state,reason,run_id))
         checkpoint(force=True)
-        return snapshot(store, run_id)
+        if store.merge_mode=='deferred' and store.merge_trigger=='paused' and not store.last_materialization_error:
+            try:
+                store.materialize_pending(5)
+            except (sqlite3.Error,OSError) as exc:
+                store.last_materialization_error=type(exc).__name__
+        return snapshot(store, run_id) if return_snapshot else None
     def cancel_waits():
         for row in store.conn.execute("SELECT wait_id FROM access_waits WHERE run_id=? AND status='waiting'",(run_id,)).fetchall():
             store.finish_access_wait(row['wait_id'],'cancelled','paused_manual')
@@ -508,6 +543,16 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=lambd
                     store.set_state(task['task_id'], 'paused_budget' if reason else 'paused_manual', reason)
                     return finish('paused_budget' if reason else 'paused_manual', reason or 'user_requested')
             checkpoint()
+    except (sqlite3.Error,OSError):
+        try:
+            with store.conn:
+                store.conn.execute("UPDATE runs SET state='paused_manual',reason='local_write_failed' WHERE run_id=?",(run_id,))
+        except sqlite3.Error:
+            pass
+        raise
     except BaseException:
-        finish('failed', 'local_exception_requires_review')
+        try:
+            finish('failed', 'local_exception_requires_review')
+        except (sqlite3.Error,OSError):
+            pass
         raise

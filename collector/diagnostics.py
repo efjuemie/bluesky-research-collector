@@ -12,6 +12,8 @@ ACTIONS = {
     'credentials_not_configured': '在本机设置 Handle 与 App Password',
     'invalid_credentials': 'Handle 或 App Password 为空或格式无效',
     'private_permissions': '私有目录权限应为0700、文件0600',
+    'local_write_failed': '本地写入失败，请检查磁盘剩余空间、项目目录权限及数据库锁，核对最后提交页后继续原运行',
+    'materialization_failed': '归并未完成，请检查可用磁盘及数据库锁，保留队列，暂停后重试归并',
     'local_lock': '关闭另一个正在使用相同会话的应用实例',
     'unsafe_authentication_target': '认证目标必须是项目允许的官方 HTTPS 地址',
     'invalid_cursor': '保留任务断点，复核该窗口；不要猜测游标',

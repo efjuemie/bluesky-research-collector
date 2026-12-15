@@ -1,0 +1,560 @@
+{
+  "v024": [
+    {
+      "worker_snapshots": 6,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": false,
+      "counts": {
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "returned": 2400,
+        "associations": 2400,
+        "project_unique_posts": 1200,
+        "duplicate_fraction": 0.5
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.588,
+          "p95_ms": 3.343,
+          "p99_ms": 3.402
+        },
+        "commit": {
+          "p50_ms": 5.23,
+          "p95_ms": 11.466,
+          "p99_ms": 11.635
+        },
+        "snapshot": {
+          "p50_ms": 1.899,
+          "p95_ms": 2.791,
+          "p99_ms": 2.791
+        },
+        "diagnostics": {
+          "p50_ms": 4.439,
+          "p95_ms": 4.99,
+          "p99_ms": 4.99
+        }
+      },
+      "ingest_s": 0.2118,
+      "merge_s": 0.0,
+      "csv_s": 0.1817,
+      "records_per_s": 11334,
+      "cpu_s": 0.429,
+      "peak_rss_mib": 42.14,
+      "db_before_merge": 6180864,
+      "wal_before_merge": 601552,
+      "final_db_bytes": 6434816
+    },
+    {
+      "worker_snapshots": 6,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": false,
+      "counts": {
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "returned": 2400,
+        "associations": 2400,
+        "project_unique_posts": 1200,
+        "duplicate_fraction": 0.5
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.136,
+          "p95_ms": 2.329,
+          "p99_ms": 3.034
+        },
+        "commit": {
+          "p50_ms": 4.378,
+          "p95_ms": 9.005,
+          "p99_ms": 9.6
+        },
+        "snapshot": {
+          "p50_ms": 1.324,
+          "p95_ms": 1.671,
+          "p99_ms": 1.671
+        },
+        "diagnostics": {
+          "p50_ms": 3.383,
+          "p95_ms": 3.474,
+          "p99_ms": 3.474
+        }
+      },
+      "ingest_s": 0.1719,
+      "merge_s": 0.0,
+      "csv_s": 0.142,
+      "records_per_s": 13963,
+      "cpu_s": 0.344,
+      "peak_rss_mib": 42.23,
+      "db_before_merge": 6180864,
+      "wal_before_merge": 601552,
+      "final_db_bytes": 6434816
+    },
+    {
+      "worker_snapshots": 6,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": false,
+      "counts": {
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "returned": 2400,
+        "associations": 2400,
+        "project_unique_posts": 1200,
+        "duplicate_fraction": 0.5
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.212,
+          "p95_ms": 2.503,
+          "p99_ms": 3.147
+        },
+        "commit": {
+          "p50_ms": 4.429,
+          "p95_ms": 9.325,
+          "p99_ms": 9.538
+        },
+        "snapshot": {
+          "p50_ms": 1.477,
+          "p95_ms": 1.592,
+          "p99_ms": 1.592
+        },
+        "diagnostics": {
+          "p50_ms": 3.646,
+          "p95_ms": 3.98,
+          "p99_ms": 3.98
+        }
+      },
+      "ingest_s": 0.1767,
+      "merge_s": 0.0,
+      "csv_s": 0.1505,
+      "records_per_s": 13584,
+      "cpu_s": 0.359,
+      "peak_rss_mib": 42.3,
+      "db_before_merge": 6180864,
+      "wal_before_merge": 601552,
+      "final_db_bytes": 6434816
+    }
+  ],
+  "v025": [
+    {
+      "worker_snapshots": 0,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": false,
+      "counts": {
+        "returned": 2400,
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "associations": 2400,
+        "duplicate_fraction": 0.5,
+        "project_unique_posts": 1200
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.932,
+          "p95_ms": 3.92,
+          "p99_ms": 4.013
+        },
+        "commit": {
+          "p50_ms": 5.445,
+          "p95_ms": 12.686,
+          "p99_ms": 17.338
+        },
+        "snapshot": {
+          "p50_ms": 1.709,
+          "p95_ms": 2.787,
+          "p99_ms": 2.787
+        },
+        "diagnostics": {
+          "p50_ms": 4.815,
+          "p95_ms": 5.101,
+          "p99_ms": 5.101
+        },
+        "light": {
+          "p50_ms": 0.079,
+          "p95_ms": 0.234,
+          "p99_ms": 0.234
+        }
+      },
+      "ingest_s": 0.2455,
+      "merge_s": 0.0,
+      "csv_s": 0.1528,
+      "records_per_s": 9777,
+      "cpu_s": 0.44,
+      "peak_rss_mib": 37.75,
+      "db_before_merge": 6209536,
+      "wal_before_merge": 609792,
+      "final_db_bytes": 6463488
+    },
+    {
+      "worker_snapshots": 0,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": false,
+      "counts": {
+        "returned": 2400,
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "associations": 2400,
+        "duplicate_fraction": 0.5,
+        "project_unique_posts": 1200
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.198,
+          "p95_ms": 2.72,
+          "p99_ms": 3.37
+        },
+        "commit": {
+          "p50_ms": 3.877,
+          "p95_ms": 9.119,
+          "p99_ms": 9.69
+        },
+        "snapshot": {
+          "p50_ms": 1.303,
+          "p95_ms": 1.553,
+          "p99_ms": 1.553
+        },
+        "diagnostics": {
+          "p50_ms": 3.618,
+          "p95_ms": 3.784,
+          "p99_ms": 3.784
+        },
+        "light": {
+          "p50_ms": 0.059,
+          "p95_ms": 0.156,
+          "p99_ms": 0.156
+        }
+      },
+      "ingest_s": 0.1712,
+      "merge_s": 0.0,
+      "csv_s": 0.1277,
+      "records_per_s": 14016,
+      "cpu_s": 0.331,
+      "peak_rss_mib": 42.2,
+      "db_before_merge": 6209536,
+      "wal_before_merge": 609792,
+      "final_db_bytes": 6463488
+    },
+    {
+      "worker_snapshots": 0,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": false,
+      "counts": {
+        "returned": 2400,
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "associations": 2400,
+        "duplicate_fraction": 0.5,
+        "project_unique_posts": 1200
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.237,
+          "p95_ms": 2.463,
+          "p99_ms": 2.472
+        },
+        "commit": {
+          "p50_ms": 3.955,
+          "p95_ms": 8.965,
+          "p99_ms": 9.232
+        },
+        "snapshot": {
+          "p50_ms": 1.316,
+          "p95_ms": 1.555,
+          "p99_ms": 1.555
+        },
+        "diagnostics": {
+          "p50_ms": 3.63,
+          "p95_ms": 3.76,
+          "p99_ms": 3.76
+        },
+        "light": {
+          "p50_ms": 0.065,
+          "p95_ms": 0.159,
+          "p99_ms": 0.159
+        }
+      },
+      "ingest_s": 0.1699,
+      "merge_s": 0.0,
+      "csv_s": 0.1313,
+      "records_per_s": 14127,
+      "cpu_s": 0.334,
+      "peak_rss_mib": 42.03,
+      "db_before_merge": 6209536,
+      "wal_before_merge": 609792,
+      "final_db_bytes": 6463488
+    }
+  ],
+  "deferred": [
+    {
+      "worker_snapshots": 0,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": true,
+      "counts": {
+        "returned": 2400,
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "associations": 2400,
+        "duplicate_fraction": 0.5,
+        "project_unique_posts": 1200
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.147,
+          "p95_ms": 2.468,
+          "p99_ms": 4.021
+        },
+        "commit": {
+          "p50_ms": 1.922,
+          "p95_ms": 2.387,
+          "p99_ms": 6.444
+        },
+        "snapshot": {
+          "p50_ms": 1.613,
+          "p95_ms": 1.898,
+          "p99_ms": 1.898
+        },
+        "diagnostics": {
+          "p50_ms": 3.954,
+          "p95_ms": 4.063,
+          "p99_ms": 4.063
+        },
+        "light": {
+          "p50_ms": 0.138,
+          "p95_ms": 0.211,
+          "p99_ms": 0.211
+        }
+      },
+      "ingest_s": 0.1184,
+      "merge_s": 0.1047,
+      "csv_s": 0.143,
+      "records_per_s": 20274,
+      "cpu_s": 0.399,
+      "peak_rss_mib": 42.95,
+      "db_before_merge": 2629632,
+      "wal_before_merge": 4111792,
+      "final_db_bytes": 6606848
+    },
+    {
+      "worker_snapshots": 0,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": true,
+      "counts": {
+        "returned": 2400,
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "associations": 2400,
+        "duplicate_fraction": 0.5,
+        "project_unique_posts": 1200
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.189,
+          "p95_ms": 2.428,
+          "p99_ms": 2.625
+        },
+        "commit": {
+          "p50_ms": 1.974,
+          "p95_ms": 2.306,
+          "p99_ms": 6.501
+        },
+        "snapshot": {
+          "p50_ms": 1.532,
+          "p95_ms": 1.663,
+          "p99_ms": 1.663
+        },
+        "diagnostics": {
+          "p50_ms": 3.887,
+          "p95_ms": 4.029,
+          "p99_ms": 4.029
+        },
+        "light": {
+          "p50_ms": 0.132,
+          "p95_ms": 0.297,
+          "p99_ms": 0.297
+        }
+      },
+      "ingest_s": 0.1171,
+      "merge_s": 0.0973,
+      "csv_s": 0.1337,
+      "records_per_s": 20503,
+      "cpu_s": 0.383,
+      "peak_rss_mib": 42.75,
+      "db_before_merge": 2629632,
+      "wal_before_merge": 4111792,
+      "final_db_bytes": 6606848
+    },
+    {
+      "worker_snapshots": 0,
+      "machine": {
+        "platform": "macOS-26.6.2-arm64-arm-64bit",
+        "processor": "arm",
+        "logical_cpus": 10,
+        "physical_memory_mib": 16384.0,
+        "python": "3.9.6",
+        "sqlite": "3.51.0"
+      },
+      "deferred": true,
+      "counts": {
+        "returned": 2400,
+        "unique_posts": 1200,
+        "valid_posts": 1200,
+        "text_valid_posts": 1200,
+        "authors": 1200,
+        "associations": 2400,
+        "duplicate_fraction": 0.5,
+        "project_unique_posts": 1200
+      },
+      "author_plan": [
+        "USE TEMP B-TREE FOR count(DISTINCT)",
+        "SCAN q USING COVERING INDEX sqlite_autoindex_post_run_quality_1",
+        "SEARCH p USING INDEX sqlite_autoindex_posts_1 (post_uri=?)"
+      ],
+      "timings": {
+        "normalize": {
+          "p50_ms": 2.19,
+          "p95_ms": 2.43,
+          "p99_ms": 2.476
+        },
+        "commit": {
+          "p50_ms": 1.938,
+          "p95_ms": 2.673,
+          "p99_ms": 7.087
+        },
+        "snapshot": {
+          "p50_ms": 1.546,
+          "p95_ms": 1.729,
+          "p99_ms": 1.729
+        },
+        "diagnostics": {
+          "p50_ms": 3.82,
+          "p95_ms": 3.979,
+          "p99_ms": 3.979
+        },
+        "light": {
+          "p50_ms": 0.134,
+          "p95_ms": 0.18,
+          "p99_ms": 0.18
+        }
+      },
+      "ingest_s": 0.1175,
+      "merge_s": 0.0925,
+      "csv_s": 0.1299,
+      "records_per_s": 20420,
+      "cpu_s": 0.375,
+      "peak_rss_mib": 42.92,
+      "db_before_merge": 2629632,
+      "wal_before_merge": 4111792,
+      "final_db_bytes": 6606848
+    }
+  ]
+}

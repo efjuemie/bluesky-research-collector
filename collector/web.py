@@ -1,10 +1,14 @@
 """Loopback UI. Polling/export are local; only explicit start/configure may network."""
 import hashlib
+import errno
+from collections import OrderedDict
 import json
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -26,8 +30,15 @@ def create_app(root=None, api_factory=None):
     csrf = secrets.token_urlsafe(32)
     projects = root / 'projects' / 'web'
     private = root / 'config'
-    state = {'thread': None, 'project': None, 'run_id': None, 'error': None, 'action': None}
+    state = {'thread': None, 'project': None, 'run_id': None, 'error': None, 'action': None,
+             'maintenance': False, 'export': None, 'export_thread': None}
     lock, stop = threading.Lock(), threading.Event()
+    cache_lock = threading.Lock()
+    snapshots, flights = OrderedDict(), {}
+    export_cancel = threading.Event()
+    app.extensions['export_cancel'] = export_cancel
+    defaults = {'stats_interval': 30, 'exact_policy': 'auto', 'merge_mode': 'realtime',
+                'merge_trigger': 'paused', 'resources': False}
     app.extensions['collector_state'] = state
     app.extensions['collector_stop'] = stop
 
@@ -52,8 +63,29 @@ def create_app(root=None, api_factory=None):
         return value
 
     def idle():
-        if active():
+        if active() or state['maintenance'] or (state['export'] and state['export']['status'] == 'running'):
             abort(409, '请先暂停当前采集或等待操作完成')
+
+    def preferences(identity):
+        path = directory(identity) / 'performance.json'
+        return dict(defaults, **(json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}))
+
+    @app.route('/api/projects/<identity>/performance', methods=['GET', 'POST'])
+    def performance(identity):
+        if request.method == 'GET':
+            return jsonify(preferences(identity))
+        data = payload()
+        options = {'stats_interval': (2, 5, 10, 20, 30, 60, 300, 600, None),
+                   'exact_policy': ('auto', 'manual'), 'merge_mode': ('realtime', 'deferred'),
+                   'merge_trigger': ('manual', 'paused', 'idle'), 'resources': (True, False)}
+        with lock:
+            prefs = preferences(identity)
+            for key, value in data.items():
+                if key not in options or value not in options[key] or (key == 'stats_interval' and isinstance(value, bool)):
+                    raise ValueError('未知性能设置或设置值')
+                prefs[key] = value
+            atomic_json(directory(identity) / 'performance.json', prefs)
+        return jsonify(prefs)
 
     def connect(identity):
         path = directory(identity) / 'research.sqlite3'
@@ -172,7 +204,7 @@ def create_app(root=None, api_factory=None):
         result['confirmation'] = hashlib.sha256(json.dumps(result['config'], sort_keys=True).encode()).hexdigest()
         return jsonify(result)
 
-    def background(identity, run_id, config, net, confirmed_continue=False):
+    def background(identity, run_id, config, net, prefs, confirmed_continue=False):
         from .api import BlueskyAPI, NetworkGate, CollectorError, AccessPaused
         from .storage import Store
         from .scheduler import run_collection
@@ -180,7 +212,11 @@ def create_app(root=None, api_factory=None):
         api = None
         try:
             with Store(directory(identity) / 'research.sqlite3') as store:
+                state['store'] = store
+                store.merge_mode = prefs['merge_mode']
+                store.merge_trigger = prefs['merge_trigger']
                 collecting = False
+                state['materialization_error'] = None
                 auth_started = time.monotonic()
                 control = store.conn.execute('SELECT active_seconds,policy_json FROM run_control WHERE run_id=?', (run_id,)).fetchone()
                 run_state = store.conn.execute('SELECT state FROM runs WHERE run_id=?',(run_id,)).fetchone()
@@ -193,6 +229,9 @@ def create_app(root=None, api_factory=None):
                 def auth_stop():
                     return stop.is_set() or budget_hit()
                 try:
+                    if store.merge_mode == 'realtime':
+                        while not stop.is_set() and store.materialize_pending(max_pages=5):
+                            pass
                     if budget_hit():
                         raise CollectorError('local_budget_exhausted')
                     if stop.is_set():
@@ -226,11 +265,26 @@ def create_app(root=None, api_factory=None):
                     with store.conn:
                         store.conn.execute('UPDATE run_control SET active_seconds=? WHERE run_id=?', (base_active+time.monotonic()-auth_started,run_id))
                     collecting = True
-                    run_collection(store, api, run_id, should_stop=stop.is_set)
+                    run_collection(store, api, run_id, should_stop=stop.is_set, return_snapshot=False)
                     if state['action'] == 'stop':
                         with store.conn:
                             store.conn.execute("UPDATE runs SET state='stopped',reason='stopped_by_user' WHERE run_id=?", (run_id,))
                 except Exception as exc:
+                    disk_error = isinstance(exc, sqlite3.Error) or (isinstance(exc, OSError) and
+                        exc.errno in {errno.ENOSPC, errno.EIO, errno.EROFS, errno.EACCES, errno.EPERM, errno.EFBIG, getattr(errno, 'EDQUOT', -1)})
+                    if disk_error:
+                        diagnostic = safe_diagnostic('local_write_failed', 'collection', exception_class=type(exc).__name__)
+                        state['error'] = diagnostic
+                        try:
+                            with store.conn:
+                                store.conn.execute("UPDATE runs SET state='paused_manual',reason='local_write_failed' WHERE run_id=?", (run_id,))
+                        except sqlite3.Error:
+                            pass  # The last committed page remains the recovery boundary.
+                        try:
+                            atomic_json(directory(identity) / ('run-%s.diagnostic.json' % run_id), diagnostic)
+                        except OSError:
+                            pass
+                        return
                     diagnostic = getattr(exc, 'diagnostic', safe_diagnostic('local_error', 'collection'))
                     state['error'] = diagnostic
                     kind = diagnostic['safe_error_kind']
@@ -264,6 +318,14 @@ def create_app(root=None, api_factory=None):
             # Lock acquisition failure must never write through an unlocked connection.
             diagnostic=getattr(exc,'diagnostic',None)
             state['error']=diagnostic if isinstance(diagnostic,dict) else safe_diagnostic('local_error','open_project',exception_class=type(exc).__name__)
+        finally:
+            store = state.get('store')
+            if store:
+                state['materialization_error'] = getattr(store, 'last_materialization_error', None)
+                state['last_commit_seconds'] = getattr(store, 'last_commit_seconds', None)
+                if state['materialization_error'] and not state['error']:
+                    state['error'] = safe_diagnostic('materialization_failed', 'collection')
+            state['store'] = None
 
     @app.post('/api/projects/<identity>/start')
     def start(identity):
@@ -276,6 +338,9 @@ def create_app(root=None, api_factory=None):
             if item['archived']:
                 abort(409, '归档项目请先取消归档')
             config = normalize_config(item['config'])
+            prefs = preferences(identity)
+            if prefs['merge_mode'] == 'deferred' and config['max_unique_posts'] is not None:
+                abort(409, '独立有效数量预算启用时请使用实时归并')
             confirmation = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
             if data.get('authorization') is not True or data.get('confirmation') != confirmation:
                 abort(400, '请先预览当前保存配置，并明确同意本轮真实请求')
@@ -304,6 +369,9 @@ def create_app(root=None, api_factory=None):
                     if same_run_recovery:
                         from .api import NetworkGate
                         from .recovery import prepare_run_recovery
+                        from .storage import merge_status
+                        if merge_status(store.conn)['project_pending_pages']:
+                            abort(409, '请先完成待归并页，再执行完整恢复预检')
                         access_status=NetworkGate(private/'access.local.json').status()
                         access_status['session_lock_available']=session_lock_available()
                         try:
@@ -319,8 +387,9 @@ def create_app(root=None, api_factory=None):
                                        (json.dumps(policy,sort_keys=True),run_id))
             (directory(identity) / ('run-%s.diagnostic.json' % run_id)).unlink(missing_ok=True)
             stop.clear()
-            state.update(project=identity, run_id=run_id, error=None, action=None)
-            thread = threading.Thread(target=background, args=(identity, run_id, config, item['network'],confirmed_continue), daemon=True)
+            state.update(project=identity, run_id=run_id, error=None, action=None,
+                         materialization_error=None, last_commit_seconds=None)
+            thread = threading.Thread(target=background, args=(identity, run_id, config, item['network'],prefs,confirmed_continue), daemon=True)
             state['thread'] = thread
             thread.start()
             return jsonify(run_id=run_id)
@@ -333,6 +402,9 @@ def create_app(root=None, api_factory=None):
         if conn is None:
             abort(404,'项目数据库不存在')
         try:
+            from .storage import merge_status
+            if merge_status(conn, run_id)['project_pending_pages']:
+                abort(409, '请先完成待归并页，再执行完整恢复预检')
             run=conn.execute('SELECT 1 FROM runs WHERE run_id=?',(run_id,)).fetchone()
             if not run:
                 abort(404,'未知运行ID')
@@ -390,6 +462,9 @@ def create_app(root=None, api_factory=None):
             if data.get('confirmed') is not True:
                 abort(400, '本地复核需要明确确认；此操作不会启动API请求')
             with Store(directory(identity) / 'research.sqlite3') as store:
+                from .storage import merge_status
+                if merge_status(store.conn)['project_pending_pages']:
+                    abort(409, '请先归并待处理页，再执行恢复复核')
                 task = store.task(task_id)
                 if task['run_id'] != data.get('run_id'):
                     abort(409, '复核窗口与当前选择运行不匹配')
@@ -416,6 +491,53 @@ def create_app(root=None, api_factory=None):
         conn = connect(identity)
         result = {'project': item, 'database': str(directory(identity) / 'research.sqlite3'),
                   'active': active() and state['project'] == identity, 'error': None}
+        if request.args.get('light') == '1':
+            try:
+                from .monitor import light_snapshot
+                from .storage import merge_status
+                from .api import NetworkGate
+                result['runs'] = []
+                if conn:
+                    result['runs'] = [dict(r) for r in conn.execute('SELECT * FROM runs ORDER BY run_id DESC')]
+                    run_id = request.args.get('run_id', type=int)
+                    if run_id is None and result['runs']:
+                        run_id = result['runs'][0]['run_id']
+                    if run_id is not None:
+                        try:
+                            result['snapshot'] = light_snapshot(conn, run_id)
+                        except ValueError as exc:
+                            abort(404, str(exc))
+                        result['merge'] = merge_status(conn, run_id, lightweight=True)
+                        result['active'] = active() and state['project'] == identity and state['run_id'] == run_id
+                        if state['project'] == identity and state['run_id'] == run_id:
+                            result['error'] = state['error']
+                        result['error'] = result['error'] or result['snapshot'].get('diagnostic')
+                        diagnostic_file = directory(identity) / ('run-%s.diagnostic.json' % run_id)
+                        if not result['active'] and diagnostic_file.exists() and result['snapshot']['state'] in ('failed','paused_access'):
+                            result['error'] = json.loads(diagnostic_file.read_text(encoding='utf-8'))
+                gate = NetworkGate(private / 'access.local.json')
+                result['access'] = gate.status()
+                result['access'].update(recent_global_wait_count=gate._recent_global_wait_count(), global_hourly_wait_limit=5)
+                if conn and result.get('snapshot'):
+                    cutoff = (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
+                    count = conn.execute("""SELECT COUNT(*) FROM access_waits WHERE run_id=?
+                        AND reason IN ('rate_limited_429','server_retry_wait','temporary_server') AND started_at>=?""",
+                        (result['snapshot']['run_id'], cutoff)).fetchone()[0]
+                    result['wait_counters'] = {'recent_run_wait_count': count,
+                        'recent_global_wait_count': result['access']['recent_global_wait_count'],
+                        'global_hourly_wait_limit': 5}
+                store = state.get('store') if result['active'] else None
+                result['current_merge_mode'] = getattr(store, 'merge_mode', None)
+                result['preferences'] = preferences(identity)
+                result['materialization_error'] = (getattr(store, 'last_materialization_error', None) if store else
+                    state.get('materialization_error') if state['project'] == identity else None)
+                if result['materialization_error'] and not result['error']:
+                    from .diagnostics import safe_diagnostic
+                    result['error'] = safe_diagnostic('materialization_failed', 'collection')
+                return jsonify(result)
+            finally:
+                if conn:
+                    conn.close()
         if conn:
             try:
                 from .scheduler import snapshot
@@ -454,6 +576,159 @@ def create_app(root=None, api_factory=None):
                 conn.close()
         return jsonify(result)
 
+    @app.post('/api/projects/<identity>/runs/<int:run_id>/statistics')
+    def statistics(identity, run_id):
+        """One in-flight read snapshot per project/run, with bounded shared cache."""
+        data = payload()
+        prefs = preferences(identity)
+        manual = data.get('manual') is True
+        if not manual and prefs['stats_interval'] is None:
+            abort(409, '自动统计已关闭，请手动刷新')
+        exact = manual or prefs['exact_policy'] == 'auto'
+        key = (identity, run_id)
+        while True:
+            with cache_lock:
+                cached = snapshots.get(key)
+                if (not manual and cached and cached['exact'] == exact and
+                    time.monotonic() - cached['monotonic'] < prefs['stats_interval']):
+                    snapshots.move_to_end(key)
+                    return jsonify(dict(cached['value'], cached=True))
+                flight = flights.get(key)
+                if flight is None:
+                    if len(flights) >= 4:
+                        abort(503, '统计任务较多，请稍后重试')
+                    flight = {'event': threading.Event(), 'exact': exact}
+                    flights[key] = flight
+                    break
+            if not flight['event'].wait(120):
+                abort(503, '统计仍在计算，请稍后重试')
+            if 'value' not in flight:
+                abort(503, '统计查询失败，保留上次结果')
+            if not exact or flight['exact']:
+                return jsonify(dict(flight['value'], cached=True))
+        started = time.monotonic()
+        conn = None
+        try:
+            from .scheduler import snapshot
+            from .monitor import quality_summary
+            from .storage import merge_status
+            conn = connect(identity)
+            if not conn:
+                abort(404, '项目数据库不存在')
+            watermark = conn.execute('SELECT MAX(page_id) FROM page_audit WHERE run_id=?', (run_id,)).fetchone()[0]
+            value = snapshot(conn, run_id, exact=exact)
+            value.pop('daily_coverage', None)
+            if value.get('current_task'):
+                value['current_task'].pop('cursor', None)
+            result = {'snapshot': value, 'quality': quality_summary(conn, run_id),
+                      'merge': merge_status(conn, run_id), 'page_watermark': watermark,
+                      'updated_at': datetime.now(timezone.utc).isoformat(),
+                      'duration_seconds': time.monotonic() - started, 'cached': False}
+            with cache_lock:
+                previous = snapshots.get(key)
+                if exact:
+                    exact_counts = dict(value['counts'])
+                    exact_at = result['updated_at']
+                    exact_watermark = watermark
+                else:
+                    exact_counts = previous.get('exact_counts') if previous else None
+                    exact_at = previous.get('exact_at') if previous else None
+                    exact_watermark = previous.get('exact_watermark') if previous else None
+                    if exact_counts:
+                        for name, count in exact_counts.items():
+                            if name != 'returned':
+                                value['counts'][name] = count
+                result['exact_updated_at'] = exact_at
+                result['exact_page_watermark'] = exact_watermark
+                snapshots[key] = {'value': result, 'monotonic': time.monotonic(), 'exact': exact,
+                                  'exact_counts': exact_counts, 'exact_at': exact_at,
+                                  'exact_watermark': exact_watermark}
+                snapshots.move_to_end(key)
+                while len(snapshots) > 8:
+                    snapshots.popitem(last=False)
+                flight['value'] = result
+            return jsonify(result)
+        finally:
+            if conn:
+                conn.close()
+            with cache_lock:
+                flights.pop(key, None)
+                flight['event'].set()
+
+    @app.get('/api/projects/<identity>/runs/<int:run_id>/details/<kind>')
+    def details(identity, run_id, kind):
+        conn = connect(identity)
+        if not conn:
+            abort(404, '项目数据库不存在')
+        try:
+            if not conn.execute('SELECT 1 FROM runs WHERE run_id=?', (run_id,)).fetchone():
+                abort(404, '未知运行ID')
+            page = max(1, request.args.get('page', 1, type=int))
+            size = 50
+            offset = (page-1)*size
+            if kind == 'windows':
+                from .monitor import window_diagnostics
+                from .storage import merge_status
+                rows = window_diagnostics(conn, run_id, size+1, offset)
+                if merge_status(conn, run_id)['pending_pages']:
+                    for row in rows:
+                        row.update(unique_uris=None, declared_time_anomalies=None,
+                                   reported_minus_unique=None, current_reported_gap=None,
+                                   report_comparison='待归并，独立URI与差额暂不可用')
+            elif kind == 'daily':
+                from .monitor import daily_coverage
+                rows = daily_coverage(conn, run_id)[offset:offset+size+1]
+            elif kind == 'recovery':
+                from .monitor import recovery_candidates
+                from .storage import merge_status
+                from .api import NetworkGate
+                if merge_status(conn)['project_pending_pages']:
+                    abort(409, '请先完成待归并页，再检查历史复核证据')
+                rows = recovery_candidates(conn, run_id, NetworkGate(private/'access.local.json').status(), size+1, offset)
+            else:
+                abort(404)
+            return jsonify(rows=rows[:size], has_more=len(rows)>size, page=page)
+        finally:
+            conn.close()
+
+    @app.get('/api/projects/<identity>/resources')
+    def resources(identity):
+        path = directory(identity) / 'research.sqlite3'
+        def size(file):
+            try:
+                return file.stat().st_size
+            except FileNotFoundError:
+                return 0
+        rss = None
+        try:
+            import os
+            rss = int(subprocess.check_output(['ps', '-o', 'rss=', '-p', str(os.getpid())],
+                                               timeout=2, text=True).strip()) * 1024
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        store = state.get('store') if state['project'] == identity else None
+        return jsonify(database_bytes=size(path), wal_bytes=size(Path(str(path)+'-wal')),
+                       disk_free_bytes=shutil.disk_usage(directory(identity)).free, rss_bytes=rss,
+                       last_commit_seconds=(getattr(store, 'last_commit_seconds', None) if store else
+                           state.get('last_commit_seconds') if state['project'] == identity else None))
+
+    @app.post('/api/projects/<identity>/materialize')
+    def materialize(identity):
+        from .storage import Store, merge_status
+        path = directory(identity) / 'research.sqlite3'
+        if not path.exists():
+            abort(404, '项目数据库不存在')
+        with lock:
+            idle()
+            state['maintenance'] = True
+        try:
+            with Store(path) as store:
+                processed = store.materialize_pending(max_pages=5)
+                return jsonify(processed=processed, merge=merge_status(store.conn))
+        finally:
+            with lock:
+                state['maintenance'] = False
+
     @app.get('/api/projects/<identity>/posts')
     def posts(identity):
         conn = connect(identity)
@@ -461,9 +736,24 @@ def create_app(root=None, api_factory=None):
             return jsonify(rows=[], total=0)
         try:
             page = max(1, request.args.get('page', 1, type=int))
-            query = request.args.get('q', '')
-            rows = conn.execute('SELECT data_json FROM posts WHERE data_json LIKE ? ORDER BY post_uri LIMIT 30 OFFSET ?', ('%' + query + '%', (page-1)*30))
-            return jsonify(rows=[json.loads(row[0]) for row in rows], total=conn.execute('SELECT COUNT(*) FROM posts WHERE data_json LIKE ?', ('%' + query + '%',)).fetchone()[0])
+            query = request.args.get('q', '').strip()
+            clauses, args = [], []
+            if query:
+                clauses.append('data_json LIKE ?')
+                args.append('%' + query + '%')
+            where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
+            if 'after' in request.args:
+                after = request.args.get('after')
+                if after:
+                    clauses.append('post_uri > ?')
+                    args.append(after)
+                where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
+                rows = list(conn.execute('SELECT post_uri,data_json FROM posts' + where + ' ORDER BY post_uri LIMIT 31', args))
+                return jsonify(rows=[json.loads(row['data_json']) for row in rows[:30]],
+                               next_cursor=rows[29]['post_uri'] if len(rows)>30 else None)
+            rows = conn.execute('SELECT data_json FROM posts' + where + ' ORDER BY post_uri LIMIT 30 OFFSET ?', (*args, (page-1)*30))
+            total = conn.execute('SELECT COUNT(*) FROM posts' + where, args).fetchone()[0]
+            return jsonify(rows=[json.loads(row[0]) for row in rows], total=total)
         finally:
             conn.close()
 
@@ -519,18 +809,68 @@ def create_app(root=None, api_factory=None):
 
     @app.post('/api/projects/<identity>/export')
     def export(identity):
-        from .export import export_project
+        from .storage import merge_status
         data = payload()
-        directory(identity)
+        db = directory(identity) / 'research.sqlite3'
+        if not db.exists():
+            abort(404, '项目数据库不存在')
         formats = data.get('formats', ['csv'])
         if not isinstance(formats, list) or not formats or set(formats) - {'csv', 'xlsx'}:
             raise ValueError('格式仅支持csv/xlsx')
-        path = root / 'exports' / identity / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid4().hex[:8])
-        result = export_project(directory(identity) / 'research.sqlite3', path, formats=tuple(formats),
-                                run_id=data.get('run_id'), keywords=data.get('keywords') or None,
-                                start=data.get('start') or None, end=data.get('end') or None,
-                                valid_only=data.get('valid_only', True), text_only=data.get('text_only', False),
-                                excel_safe=data.get('excel_safe', True))
-        return jsonify(directory=str(path), manifest=result)
+        with lock:
+            idle()
+            conn = connect(identity)
+            try:
+                if merge_status(conn)['project_pending_pages'] and data.get('materialize') is not True:
+                    abort(409, '存在待归并页，请明确选择先完成归并再导出')
+            finally:
+                conn.close()
+            job = {'id': uuid4().hex, 'project': identity, 'status': 'running', 'phase': '准备快照'}
+            state['export'] = job
+            export_cancel.clear()
+            path = root / 'exports' / identity / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + uuid4().hex[:8])
+
+            def execute():
+                try:
+                    from .export import export_project
+                    from .storage import Store
+                    if data.get('materialize') is True:
+                        job['phase'] = '归并待处理页'
+                        with Store(db) as store:
+                            while not export_cancel.is_set() and store.materialize_pending(max_pages=5):
+                                pass
+                    if export_cancel.is_set():
+                        raise ValueError('导出已取消')
+                    job['phase'] = '生成一致性快照'
+                    result = export_project(db, path, formats=tuple(formats),
+                        run_id=data.get('run_id'), keywords=data.get('keywords') or None,
+                        start=data.get('start') or None, end=data.get('end') or None,
+                        valid_only=data.get('valid_only', True), text_only=data.get('text_only', False),
+                        excel_safe=data.get('excel_safe', True), cancel=export_cancel.is_set)
+                    job.update(status='completed', directory=str(path), manifest=result)
+                except Exception as exc:
+                    job.update(status='cancelled' if export_cancel.is_set() else 'failed',
+                               error='导出已取消' if export_cancel.is_set() else '导出失败，请检查磁盘空间与本地数据')
+
+            if data.get('async') is True:
+                thread = threading.Thread(target=execute, daemon=True)
+                state['export_thread'] = thread
+                thread.start()
+                return jsonify(job_id=job['id']), 202
+            state['export_thread'] = threading.current_thread()
+        execute()
+        if job['status'] != 'completed':
+            abort(409, job.get('error', '导出失败'))
+        return jsonify(directory=job['directory'], manifest=job['manifest'])
+
+    @app.route('/api/export/<job_id>', methods=['GET', 'POST'])
+    def export_job(job_id):
+        with lock:
+            job = state['export']
+            if not job or job['id'] != job_id:
+                abort(404, '未知导出任务')
+            if request.method == 'POST' and job['status'] == 'running':
+                export_cancel.set()
+            return jsonify(job)
 
     return app

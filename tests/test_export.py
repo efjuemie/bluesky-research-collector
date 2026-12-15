@@ -252,3 +252,39 @@ def test_daily_coverage_clips_elapsed_dst_day(tmp_path):
         assert float(coverage[0]['verified_seconds'])==24*3600
         assert coverage[0]['status']=='reported_verified'
         assert coverage[0]['research_phase']==''
+
+
+def test_export_cancellation_discards_partial_output(db,tmp_path):
+    store,run=db
+    calls=0
+    def cancel():
+        nonlocal calls
+        calls+=1
+        return calls>=3
+    with pytest.raises(ValueError,match='导出已取消'):
+        export_project(store.path,tmp_path/'cancelled',run_id=run,cancel=cancel)
+    assert not (tmp_path/'cancelled').exists()
+    assert not list(tmp_path.glob('.export-*'))
+    assert store.conn.execute('SELECT COUNT(*) FROM posts').fetchone()[0]==2
+
+
+def test_deferred_export_requires_complete_project_and_matches_live(tmp_path,monkeypatch):
+    monkeypatch.setattr('collector.storage.now',lambda:'2026-11-05T00:00:00+00:00')
+    for mode in ('realtime','deferred'):
+        with Store(tmp_path/(mode+'.sqlite')) as store:
+            store.merge_mode=mode
+            run=store.create_run({'study_start':START,'study_end':END})
+            for index in range(2):
+                task=store.add_task(run,'kw'+str(index),'query'+str(index),START,END)
+                posts=[record(i) for i in range(index,102+index)]
+                store.record_page(task,posts,None,len(posts),'fp'+str(index))
+                store.set_state(task,'complete_reported')
+            if mode=='deferred':
+                with pytest.raises(ValueError,match='待归并'):
+                    export_project(store.path,tmp_path/'incomplete')
+                assert not (tmp_path/'incomplete').exists()
+                store.drain_pending()
+            export_project(store.path,tmp_path/mode)
+    for name in ('posts','post_keywords','post_hits','window_quality','page_audit',
+                 'field_coverage','daily_counts','daily_keyword_counts','keyword_summary'):
+        assert csv_rows(tmp_path/'deferred'/(name+'.csv'))==csv_rows(tmp_path/'realtime'/(name+'.csv'))

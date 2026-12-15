@@ -25,9 +25,11 @@ def main():
                 server.serve_forever()
             except KeyboardInterrupt:
                 app.extensions['collector_stop'].set()
-                thread = app.extensions['collector_state']['thread']
-                if thread:
-                    thread.join()
+                app.extensions['export_cancel'].set()
+                for key in ('thread', 'export_thread'):
+                    thread = app.extensions['collector_state'].get(key)
+                    if thread and thread.is_alive():
+                        thread.join()
             finally:
                 server.server_close()
     except (OSError, RuntimeError):

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS page_time_bounds(page_id INTEGER PRIMARY KEY REFERENC
 CREATE TABLE IF NOT EXISTS post_hits(post_uri TEXT REFERENCES posts,task_id INTEGER REFERENCES tasks,run_id INTEGER REFERENCES runs,page_id INTEGER REFERENCES page_audit,PRIMARY KEY(post_uri,task_id));
 CREATE TABLE IF NOT EXISTS post_observations(observation_id INTEGER PRIMARY KEY,post_uri TEXT REFERENCES posts,post_cid TEXT,observed_at TEXT,data_json TEXT);
 CREATE TABLE IF NOT EXISTS errors(error_id INTEGER PRIMARY KEY,run_id INTEGER,task_id INTEGER,kind TEXT,created_at TEXT,attempt_id TEXT);
+CREATE INDEX IF NOT EXISTS errors_run_task ON errors(run_id,task_id);
 CREATE TABLE IF NOT EXISTS error_details(error_id INTEGER PRIMARY KEY REFERENCES errors,diagnostic_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS invalid_records(record_id INTEGER PRIMARY KEY,page_id INTEGER REFERENCES page_audit,data_json TEXT);
 CREATE TABLE IF NOT EXISTS request_attempts(attempt_id TEXT PRIMARY KEY,run_id INTEGER NOT NULL REFERENCES runs,task_id INTEGER NOT NULL REFERENCES tasks,page_number INTEGER NOT NULL,chain_generation INTEGER NOT NULL DEFAULT 0,attempt_number INTEGER NOT NULL,cursor_hash TEXT,request_category TEXT NOT NULL DEFAULT 'search',started_at TEXT NOT NULL,completed_at TEXT,outcome TEXT NOT NULL DEFAULT 'started',http_status INTEGER,exception_class TEXT,error_kind TEXT,sdk_version TEXT,pydantic_version TEXT,field_path TEXT,error_type TEXT,content_type_class TEXT,response_bytes INTEGER,http_attempt_count INTEGER,retry_allowed INTEGER NOT NULL DEFAULT 0,retry_count INTEGER NOT NULL DEFAULT 0,next_retry_at TEXT,disposition TEXT,committed_page_id INTEGER REFERENCES page_audit,UNIQUE(run_id,task_id,chain_generation,page_number,attempt_number));
@@ -51,7 +53,43 @@ CREATE TABLE IF NOT EXISTS run_control(run_id INTEGER PRIMARY KEY REFERENCES run
 CREATE TABLE IF NOT EXISTS request_metrics(run_id INTEGER PRIMARY KEY REFERENCES runs,probe_search_calls INTEGER DEFAULT 0,pagination_search_calls INTEGER DEFAULT 0,logical_search_calls INTEGER DEFAULT 0,http_calls INTEGER DEFAULT 0,login_calls INTEGER DEFAULT 0,refresh_calls INTEGER DEFAULT 0,failed_calls INTEGER DEFAULT 0,response_decode_failures INTEGER,sdk_validation_failures INTEGER,application_parse_failures INTEGER,quarantined_records INTEGER,committed_pages INTEGER,replayed_requests INTEGER,rate_limit_events INTEGER,retry_attempts INTEGER,waiting_seconds INTEGER);
 CREATE TABLE IF NOT EXISTS post_run_quality(post_uri TEXT REFERENCES posts,run_id INTEGER REFERENCES runs,valid INTEGER,text_valid INTEGER,PRIMARY KEY(post_uri,run_id));
 CREATE TABLE IF NOT EXISTS run_events(event_id INTEGER PRIMARY KEY,run_id INTEGER REFERENCES runs,kind TEXT,created_at TEXT,details_json TEXT);
+CREATE TABLE IF NOT EXISTS pending_pages(page_id INTEGER PRIMARY KEY REFERENCES page_audit,records_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_task_hits(task_id INTEGER NOT NULL REFERENCES tasks,post_uri TEXT NOT NULL,page_id INTEGER NOT NULL REFERENCES pending_pages,PRIMARY KEY(task_id,post_uri));
+CREATE INDEX IF NOT EXISTS pending_hits_page ON pending_task_hits(page_id);
+CREATE TABLE IF NOT EXISTS materialization_control(id INTEGER PRIMARY KEY CHECK(id=1),last_materialized_at TEXT,total_pages INTEGER,returned INTEGER,last_page_id INTEGER,pending_pages INTEGER NOT NULL DEFAULT 0,pending_records INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS merge_run_status(run_id INTEGER PRIMARY KEY REFERENCES runs,total_pages INTEGER NOT NULL,returned INTEGER NOT NULL,pending_pages INTEGER NOT NULL DEFAULT 0,pending_records INTEGER NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO materialization_control(id) VALUES(1);
 '''
+
+
+def merge_status(conn, run_id=None, lightweight=False):
+    """Pending pages contain normalized evidence in original commit order."""
+    has_control=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='materialization_control'").fetchone()
+    control=conn.execute('SELECT * FROM materialization_control WHERE id=1').fetchone() if has_control else None
+    row=conn.execute('SELECT * FROM merge_run_status WHERE run_id=?',(run_id,)).fetchone() if control and run_id is not None else control
+    if row is None or row['total_pages'] is None:
+        if lightweight:
+            total=returned=None
+        else:
+            where=' WHERE run_id=?' if run_id is not None else ''
+            args=(run_id,) if run_id is not None else ()
+            total,returned=conn.execute('SELECT COUNT(*),COALESCE(SUM(returned_count),0) FROM page_audit'+where,args).fetchone()
+        pending=records=0
+    else:
+        total,returned,pending,records=(row[k] for k in ('total_pages','returned','pending_pages','pending_records'))
+        latest=conn.execute('SELECT COALESCE(MAX(page_id),0) FROM page_audit').fetchone()[0]
+        if control and control['last_page_id'] is not None and latest>control['last_page_id']:
+            if lightweight:
+                total=returned=None
+            else:
+                extra_where=' AND run_id=?' if run_id is not None else ''
+                extra_args=(control['last_page_id'],run_id) if run_id is not None else (control['last_page_id'],)
+                extra=conn.execute('SELECT COUNT(*),COALESCE(SUM(returned_count),0) FROM page_audit WHERE page_id>?'+extra_where,extra_args).fetchone()
+                total+=extra[0]
+                returned+=extra[1]
+    return dict(pending_pages=pending,pending_records=records,materialized_pages=total-pending if total is not None else None,
+                last_materialized_at=control['last_materialized_at'] if control else None,
+                returned=returned,project_pending_pages=control['pending_pages'] if control else 0)
 
 
 def public_post(value):
@@ -76,11 +114,17 @@ def cursor_hash(value):
 
 class Store:
     def __init__(self, db_path, migration_hook=None):
+        self.merge_mode = 'realtime'
+        self.merge_trigger = 'manual'
+        self.last_commit_seconds = None
+        self.last_materialization_error = None
+        self._resolved_error_tasks=set()
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = FileLock(str(self.path) + '.lock').acquire()
         try:
-            self.conn = sqlite3.connect(str(self.path), timeout=5)
+            # Keep the page-commit statements in SQLite's prepared statement cache.
+            self.conn = sqlite3.connect(str(self.path), timeout=5, cached_statements=256)
             self.conn.row_factory = sqlite3.Row
             self.conn.create_function('cursor_sha256',1,cursor_hash,deterministic=True)
             self.conn.execute('PRAGMA foreign_keys=ON')
@@ -104,13 +148,15 @@ class Store:
                         raise ValueError('迁移前一致性备份外键检查失败')
             with self.conn:
                 self.conn.execute('BEGIN')
-                for statement in SCHEMA.split(';'):
-                    if statement.strip():
-                        self.conn.execute(statement)
-                self._migrate_v6(version)
-                self.conn.execute('INSERT OR IGNORE INTO post_run_quality SELECT DISTINCT p.post_uri,h.run_id,p.valid,p.text_valid FROM posts p JOIN post_hits h USING(post_uri)')
+                if version < 6 or not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_pages'").fetchone():
+                    for statement in SCHEMA.split(';'):
+                        if statement.strip():
+                            self.conn.execute(statement)
+                if version < 6:
+                    self._migrate_v6(version)
+                    self.conn.execute('INSERT OR IGNORE INTO post_run_quality SELECT DISTINCT p.post_uri,h.run_id,p.valid,p.text_valid FROM posts p JOIN post_hits h USING(post_uri)')
                 from .diagnostics import safe_diagnostic, ACTIONS
-                for error in self.conn.execute('SELECT error_id,kind FROM errors WHERE error_id NOT IN (SELECT error_id FROM error_details)').fetchall():
+                for error in self.conn.execute('SELECT error_id,kind FROM errors WHERE error_id NOT IN (SELECT error_id FROM error_details)').fetchall() if version < 6 else ():
                     kind = error['kind'] if error['kind'] in ACTIONS else 'malformed_or_unknown_response'
                     self.conn.execute('INSERT INTO error_details VALUES(?,?)',(error['error_id'],json_value(safe_diagnostic(kind,'legacy_unknown'))))
                 if version in (1, 2):
@@ -129,7 +175,7 @@ class Store:
                         self.conn.execute('UPDATE post_run_quality SET valid=?,text_valid=? WHERE post_uri=? AND run_id=?',(valid,int(valid and bool((data.get('text') or '').strip())),row['post_uri'],row['run_id']))
                 if migration_hook:
                     migration_hook(self.conn)
-                if self.conn.execute('PRAGMA foreign_key_check').fetchone():
+                if version < 6 and self.conn.execute('PRAGMA foreign_key_check').fetchone():
                     raise ValueError('迁移外键检查失败')
                 if version in (1, 2, 3, 4) and self.conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                     raise ValueError('迁移完整性检查失败')
@@ -200,7 +246,7 @@ class Store:
             for page in pages:
                 if page.get('anomaly') in ('nonmonotonic_declared_time','nonmonotonic_declared_time_across_pages') and declared_time_review_approved(self,task_id,page['page_id']):
                     page['anomaly']=None
-        actual=self.conn.execute('SELECT COUNT(DISTINCT post_uri) FROM post_hits WHERE task_id=?',(task_id,)).fetchone()[0]
+        actual=self.task_hit_count(task_id)
         quarantined=self.conn.execute('SELECT COUNT(*) FROM quarantine_records q JOIN page_audit a USING(page_id) WHERE a.task_id=?',(task_id,)).fetchone()[0]
         result=classify_window(task,actual,pages,quarantined)
         self.conn.execute('UPDATE tasks SET execution_state=?,coverage_quality=?,review_priority=? WHERE task_id=?',
@@ -414,15 +460,133 @@ class Store:
         with self.transaction():
             error_id = self.conn.execute('INSERT INTO errors(run_id,task_id,kind,created_at,attempt_id) VALUES(?,?,?,?,?)',(run_id,task_id,kind,now(),attempt_id)).lastrowid
             self.conn.execute('INSERT INTO error_details VALUES(?,?)',(error_id,json_value(safe)))
+        self._resolved_error_tasks.discard((run_id,task_id))
         return safe
 
     def set_state(self, task_id, state, reason=None):
         with self.conn:
+            previous=self.conn.execute('SELECT state FROM tasks WHERE task_id=?',(task_id,)).fetchone()
             self.conn.execute('UPDATE tasks SET state=?,reason=? WHERE task_id=?',(state,reason,task_id))
-            self._refresh_task_quality(task_id)
+            if state != 'running' or not previous or previous[0] != 'running':
+                self._refresh_task_quality(task_id)
+
+    def task_hit_count(self, task_id):
+        return self.conn.execute('''SELECT (SELECT COUNT(*) FROM post_hits WHERE task_id=?) +
+            (SELECT COUNT(*) FROM pending_task_hits WHERE task_id=?)''',(task_id,task_id)).fetchone()[0]
+
+    def _sync_merge_counters(self, run_id):
+        """Reconcile pages appended by an older version after a source rollback."""
+        control=self.conn.execute('SELECT * FROM materialization_control WHERE id=1').fetchone()
+        if control['last_page_id'] is None:
+            total,returned,latest=self.conn.execute('SELECT COUNT(*),COALESCE(SUM(returned_count),0),COALESCE(MAX(page_id),0) FROM page_audit').fetchone()
+            self.conn.execute('UPDATE materialization_control SET total_pages=?,returned=?,last_page_id=? WHERE id=1',
+                              (total,returned,latest))
+        else:
+            latest=self.conn.execute('SELECT COALESCE(MAX(page_id),0) FROM page_audit').fetchone()[0]
+            if latest>control['last_page_id']:
+                changes=self.conn.execute('''SELECT run_id,COUNT(*),COALESCE(SUM(returned_count),0)
+                    FROM page_audit WHERE page_id>? GROUP BY run_id''',(control['last_page_id'],)).fetchall()
+                for rid,count,returned in changes:
+                    self.conn.execute('UPDATE merge_run_status SET total_pages=total_pages+?,returned=returned+? WHERE run_id=?',
+                                      (count,returned,rid))
+                self.conn.execute('UPDATE materialization_control SET total_pages=total_pages+?,returned=returned+?,last_page_id=? WHERE id=1',
+                                  (sum(r[1] for r in changes),sum(r[2] for r in changes),latest))
+        if not self.conn.execute('SELECT 1 FROM merge_run_status WHERE run_id=?',(run_id,)).fetchone():
+            total,returned=self.conn.execute('SELECT COUNT(*),COALESCE(SUM(returned_count),0) FROM page_audit WHERE run_id=?',(run_id,)).fetchone()
+            self.conn.execute('INSERT INTO merge_run_status(run_id,total_pages,returned) VALUES(?,?,?)',(run_id,total,returned))
+
+    def known_task_uris(self, task_id, uris):
+        """Include durable, unmaterialized task identities in pagination checks."""
+        uris = list(set(uris))
+        known = set()
+        for start in range(0,len(uris),400):
+            batch = uris[start:start+400]
+            placeholders = ','.join('?' for _ in batch)
+            for table in ('post_hits','pending_task_hits'):
+                known.update(row[0] for row in self.conn.execute(
+                    'SELECT post_uri FROM '+table+' WHERE task_id=? AND post_uri IN ('+placeholders+')',
+                    [task_id]+batch))
+        return known
+
+    def _merge_records(self, task, page, records, stamp):
+        """Apply the same ordered merge for live pages and queued pages."""
+        global_new = task_new = 0
+        uris = list(dict.fromkeys(record['post_uri'] for record in records))
+        previous = {}
+        for start in range(0,len(uris),400):
+            batch=uris[start:start+400]
+            sql='SELECT post_uri,data_json FROM posts WHERE post_uri IN ('+','.join('?' for _ in batch)+')'
+            previous.update((row[0],row[1]) for row in self.conn.execute(sql,batch))
+        for record in records:
+            uri=record['post_uri']
+            old=previous.get(uri)
+            prior=json.loads(old) if old is not None else {}
+            merged=dict(prior)
+            merged.update({k:v for k,v in record.items() if v is not None})
+            for key in ('like_count','reply_count','repost_count','quote_count'):
+                if key in record and record[key] is None:
+                    merged.setdefault(key,None)
+            encoded=json_value(merged)
+            global_new += int(old is None)
+            if old is not None and old != encoded:
+                self.conn.execute('INSERT INTO post_observations(post_uri,post_cid,observed_at,data_json) VALUES(?,?,?,?)',
+                                  (uri,prior.get('post_cid'),stamp,old))
+            if old != encoded:
+                self.conn.execute('''INSERT INTO posts VALUES(?,?,?,?,?,?,?) ON CONFLICT(post_uri) DO UPDATE SET
+                    author_did=excluded.author_did,created_at_utc=excluded.created_at_utc,valid=excluded.valid,
+                    text_valid=excluded.text_valid,data_json=excluded.data_json,observed_at=excluded.observed_at''',
+                    (uri,merged.get('author_did'),merged.get('created_at_utc'),record['valid'],record['text_valid'],encoded,stamp))
+            else:
+                self.conn.execute('UPDATE posts SET observed_at=? WHERE post_uri=?',(stamp,uri))
+            previous[uri]=encoded
+            fresh=self.conn.execute('INSERT OR IGNORE INTO post_hits VALUES(?,?,?,?)',
+                                    (uri,task['task_id'],task['run_id'],page)).rowcount
+            task_new+=fresh
+            self.conn.execute('''INSERT INTO post_run_quality VALUES(?,?,?,?) ON CONFLICT(post_uri,run_id)
+                DO UPDATE SET valid=excluded.valid,text_valid=excluded.text_valid''',
+                (uri,task['run_id'],record['valid'],record['text_valid']))
+            if fresh:
+                self.conn.execute('''INSERT INTO post_keyword VALUES(?,?,?,?,1) ON CONFLICT(post_uri,keyword_id)
+                    DO UPDATE SET last_run=excluded.last_run,hit_count=hit_count+1''',
+                    (uri,task['keyword_id'],task['run_id'],task['run_id']))
+        return task_new,global_new
+
+    def materialize_pending(self, max_pages=5):
+        """Commit each page atomically, in global collection order."""
+        if isinstance(max_pages,bool) or not isinstance(max_pages,int) or max_pages<1:
+            raise ValueError('归并页数必须为正整数')
+        done=0
+        started=time.monotonic()
+        while done<max_pages and (done==0 or time.monotonic()-started<1):
+            row=self.conn.execute('''SELECT p.page_id,p.records_json,a.task_id,a.observed_at FROM pending_pages p
+                JOIN page_audit a USING(page_id) ORDER BY p.page_id LIMIT 1''').fetchone()
+            if not row:
+                break
+            with self.transaction():
+                task=self.task(row['task_id'])
+                records=json.loads(row['records_json'])
+                _,global_new=self._merge_records(task,row['page_id'],records,row['observed_at'])
+                self.conn.execute('UPDATE page_audit SET global_new=? WHERE page_id=?',(global_new,row['page_id']))
+                self.conn.execute('DELETE FROM pending_task_hits WHERE page_id=?',(row['page_id'],))
+                self.conn.execute('DELETE FROM pending_pages WHERE page_id=?',(row['page_id'],))
+                self.conn.execute('''UPDATE materialization_control SET last_materialized_at=?,
+                    pending_pages=pending_pages-1,pending_records=pending_records-? WHERE id=1''',(now(),len(records)))
+                self.conn.execute('''UPDATE merge_run_status SET pending_pages=pending_pages-1,
+                    pending_records=pending_records-? WHERE run_id=?''',(len(records),task['run_id']))
+            done+=1
+        return done
+
+    def drain_pending(self):
+        while self.materialize_pending(100):
+            pass
 
     def record_page(self, task_id, records, output_cursor, hits_total, fingerprint, elapsed=0, anomaly=None, fail_hook=None,
                     raw_posts=None, warnings=None, attempt_id=None, quarantine=None):
+        started=time.monotonic()
+        if self.merge_mode not in ('realtime','deferred'):
+            raise ValueError('未知归并模式')
+        if self.merge_mode == 'realtime':
+            self.drain_pending()
         task = self.task(task_id)
         task_new = global_new = 0
         stamp = now()
@@ -447,6 +611,7 @@ class Store:
                 raise ValueError('隔离记录摘要无效')
         parsed_count=raw_count-len(quarantined)
         with self.conn:
+            self._sync_merge_counters(task['run_id'])
             page_number=task['page_count']+1
             generation=task.get('chain_generation',0)
             if attempt_id is not None:
@@ -478,6 +643,7 @@ class Store:
             times = [record['created_at_utc'] for record in records if record.get('created_at_utc')]
             self.conn.execute('INSERT INTO page_time_bounds VALUES(?,?,?)',(page,times[0] if times else None,times[-1] if times else None))
             quarantine_by_index={item['record_index']:item for item in quarantined}
+            accepted=[]
             for record_index,record in enumerate(records):
                 if record_index in quarantine_by_index:
                     item=quarantine_by_index[record_index]
@@ -488,24 +654,24 @@ class Store:
                 if not uri:
                     self.conn.execute('INSERT INTO invalid_records(page_id,data_json) VALUES(?,?)',(page,json_value(dict(record_index=record_index,reason_kind='missing_post_uri'))))
                     continue
-                previous = self.conn.execute('SELECT data_json FROM posts WHERE post_uri=?',(uri,)).fetchone()
-                merged = json.loads(previous[0]) if previous else {}
-                # Missing values do not erase known fields; counts are latest, not max.
-                merged.update({k:v for k,v in record.items() if v is not None})
-                for key in ('like_count','reply_count','repost_count','quote_count'):
-                    if key in record and record[key] is None:
-                        merged.setdefault(key,None)
-                encoded = json_value(merged)
-                global_new += int(previous is None)
-                if previous and previous[0] != encoded:
-                    self.conn.execute('INSERT INTO post_observations(post_uri,post_cid,observed_at,data_json) VALUES(?,?,?,?)',(uri,json.loads(previous[0]).get('post_cid'),stamp,previous[0]))
-                self.conn.execute('INSERT INTO posts VALUES(?,?,?,?,?,?,?) ON CONFLICT(post_uri) DO UPDATE SET author_did=excluded.author_did,created_at_utc=excluded.created_at_utc,valid=excluded.valid,text_valid=excluded.text_valid,data_json=excluded.data_json,observed_at=excluded.observed_at',
-                    (uri,merged.get('author_did'),merged.get('created_at_utc'),record['valid'],record['text_valid'],encoded,stamp))
-                fresh = self.conn.execute('INSERT OR IGNORE INTO post_hits VALUES(?,?,?,?)',(uri,task_id,task['run_id'],page)).rowcount
-                self.conn.execute('INSERT INTO post_run_quality VALUES(?,?,?,?) ON CONFLICT(post_uri,run_id) DO UPDATE SET valid=excluded.valid,text_valid=excluded.text_valid',(uri,task['run_id'],record['valid'],record['text_valid']))
-                task_new += fresh
-                if fresh:
-                    self.conn.execute('INSERT INTO post_keyword VALUES(?,?,?,?,1) ON CONFLICT(post_uri,keyword_id) DO UPDATE SET last_run=excluded.last_run,hit_count=hit_count+1',(uri,task['keyword_id'],task['run_id'],task['run_id']))
+                accepted.append(record)
+            if self.merge_mode == 'deferred':
+                uris={record['post_uri'] for record in accepted}
+                known=self.known_task_uris(task_id,uris)
+                task_new=len(uris-known)
+                self.conn.execute('INSERT INTO pending_pages VALUES(?,?)',(page,json_value(accepted)))
+                self.conn.executemany('INSERT INTO pending_task_hits VALUES(?,?,?)',
+                                      ((task_id,uri,page) for uri in uris-known))
+                global_new=None
+            else:
+                task_new,global_new=self._merge_records(task,page,accepted,stamp)
+            queued=int(self.merge_mode=='deferred')
+            self.conn.execute('''UPDATE materialization_control SET total_pages=total_pages+1,returned=returned+?,
+                last_page_id=?,pending_pages=pending_pages+?,pending_records=pending_records+? WHERE id=1''',
+                (len(records),page,queued,queued*len(accepted)))
+            self.conn.execute('''UPDATE merge_run_status SET total_pages=total_pages+1,returned=returned+?,
+                pending_pages=pending_pages+?,pending_records=pending_records+? WHERE run_id=?''',
+                (len(records),queued,queued*len(accepted),task['run_id']))
             if fail_hook:
                 fail_hook()
             self.conn.execute('UPDATE page_audit SET task_new=?,global_new=? WHERE page_id=?',(task_new,global_new,page))
@@ -519,15 +685,57 @@ class Store:
                     disposition=COALESCE(disposition,'page_committed'),committed_page_id=? WHERE attempt_id=?''',(stamp,page,attempt_id))
             self.conn.execute('''UPDATE request_metrics SET committed_pages=COALESCE(committed_pages,0)+1,
                 quarantined_records=COALESCE(quarantined_records,0)+? WHERE run_id=?''',(len(quarantined),task['run_id']))
-            from .recovery import _persist_resolved_error_dispositions
-            _persist_resolved_error_dispositions(self.conn,task['run_id'])
-            self._refresh_task_quality(task_id)
+            error_task=(task['run_id'],task_id)
+            checked_error=False
+            if error_task not in self._resolved_error_tasks and self.conn.execute(
+                    'SELECT 1 FROM errors WHERE run_id=? AND task_id=? LIMIT 1',error_task).fetchone():
+                checked_error=True
+                from .recovery import _persist_resolved_error_dispositions
+                _persist_resolved_error_dispositions(self.conn,task['run_id'])
+                from .recovery import RECOVERY_RESOLVED_EVENT
+                unresolved=self.conn.execute('''SELECT 1 FROM errors e WHERE e.run_id=? AND e.task_id=?
+                    AND NOT EXISTS(SELECT 1 FROM run_events v WHERE v.run_id=e.run_id AND v.kind=?
+                    AND CASE WHEN json_valid(v.details_json) THEN json_extract(v.details_json,'$.error_id') END=e.error_id)
+                    LIMIT 1''',(*error_task,RECOVERY_RESOLVED_EVENT)).fetchone()
+            else:
+                unresolved=None
+            self.conn.execute("""UPDATE tasks SET execution_state='active',coverage_quality='interrupted',
+                review_priority=CASE WHEN review_priority=3 OR ? THEN 3 ELSE 2 END WHERE task_id=?""",(bool(quarantined),task_id))
+            if anomaly or not output_cursor or task.get('coverage_quality')=='pagination_anomaly':
+                self._refresh_task_quality(task_id)
+        self.last_commit_seconds=time.monotonic()-started
+        if checked_error and unresolved is None:
+            if len(self._resolved_error_tasks)>=256:
+                self._resolved_error_tasks.clear()
+            self._resolved_error_tasks.add(error_task)
         return task_new, global_new
 
     def valid_count(self, run_id=None):
         if run_id is None:
             return self.conn.execute('SELECT count(*) FROM posts WHERE valid=1').fetchone()[0]
+        if getattr(self,'_valid_count_run',None)==run_id:
+            return self.conn.execute('SELECT amount FROM temp.valid_count_cache WHERE run_id=?',(run_id,)).fetchone()[0]
         return self.conn.execute('SELECT count(*) FROM post_run_quality WHERE valid=1 AND run_id=?',(run_id,)).fetchone()[0]
+
+    def enable_valid_count_cache(self, run_id):
+        """Maintain the exact budget count transactionally for this connection."""
+        if getattr(self,'_valid_count_run',None)==run_id:
+            return
+        with self.conn:
+            self.conn.execute('CREATE TEMP TABLE IF NOT EXISTS valid_count_cache(run_id INTEGER PRIMARY KEY,amount INTEGER NOT NULL)')
+            self.conn.execute('''CREATE TEMP TRIGGER IF NOT EXISTS valid_count_insert AFTER INSERT ON main.post_run_quality
+                BEGIN UPDATE valid_count_cache SET amount=amount+CASE WHEN NEW.valid=1 THEN 1 ELSE 0 END
+                WHERE run_id=NEW.run_id; END''')
+            self.conn.execute('''CREATE TEMP TRIGGER IF NOT EXISTS valid_count_delete AFTER DELETE ON main.post_run_quality
+                BEGIN UPDATE valid_count_cache SET amount=amount-CASE WHEN OLD.valid=1 THEN 1 ELSE 0 END
+                WHERE run_id=OLD.run_id; END''')
+            self.conn.execute('''CREATE TEMP TRIGGER IF NOT EXISTS valid_count_update AFTER UPDATE OF valid,run_id ON main.post_run_quality
+                BEGIN UPDATE valid_count_cache SET amount=amount-CASE WHEN OLD.valid=1 THEN 1 ELSE 0 END WHERE run_id=OLD.run_id;
+                UPDATE valid_count_cache SET amount=amount+CASE WHEN NEW.valid=1 THEN 1 ELSE 0 END WHERE run_id=NEW.run_id; END''')
+            self.conn.execute('DELETE FROM temp.valid_count_cache')
+            self.conn.execute('''INSERT INTO temp.valid_count_cache SELECT ?,COUNT(*) FROM post_run_quality
+                WHERE run_id=? AND valid=1''',(run_id,run_id))
+        self._valid_count_run=run_id
 
     def seed_plan(self, run_id, preview):
         """All root tasks and day mappings commit together, including config freeze."""
