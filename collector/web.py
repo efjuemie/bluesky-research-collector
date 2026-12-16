@@ -327,6 +327,17 @@ def create_app(root=None, api_factory=None):
                     state['error'] = safe_diagnostic('materialization_failed', 'collection')
             state['store'] = None
 
+    def legacy_review_required(conn, run_id):
+        return conn.execute("SELECT 1 FROM tasks WHERE run_id=? AND state='incomplete' AND reason IN ('nonmonotonic_declared_time','nonmonotonic_declared_time_across_pages') LIMIT 1", (run_id,)).fetchone() is not None
+
+    def resume_status(conn, snapshot, access):
+        if not snapshot or snapshot['state'] != 'finished_with_unresolved_windows':
+            return
+        circuit = snapshot['circuit_resume']
+        circuit['global_access_paused'] = bool(access.get('reason'))
+        circuit['legacy_review_required'] = legacy_review_required(conn, snapshot['run_id'])
+        circuit['can_continue'] = circuit['eligible'] and not circuit['global_access_paused'] and not circuit['legacy_review_required']
+
     @app.post('/api/projects/<identity>/start')
     def start(identity):
         from .storage import Store
@@ -353,19 +364,40 @@ def create_app(root=None, api_factory=None):
                 else:
                     row = store.conn.execute('SELECT r.state,r.reason,c.config_json FROM runs r JOIN run_control c USING(run_id) WHERE r.run_id=?', (run_id,)).fetchone()
                     same_run_recovery = row is not None and row['state']=='failed' and row['reason'] in ('malformed_or_unknown_response','local_lock')
-                    if row is None or (row['state'] not in ('pending', 'paused_manual', 'paused_budget', 'running', 'stopped', 'paused_access') and not (row['state'] == 'failed' and row['reason'] == 'authentication_401') and not same_run_recovery):
+                    same_run_unresolved = row is not None and row['state']=='finished_with_unresolved_windows'
+                    if row is None or (row['state'] not in ('pending', 'paused_manual', 'paused_budget', 'running', 'stopped', 'paused_access') and not (row['state'] == 'failed' and row['reason'] == 'authentication_401') and not same_run_recovery and not same_run_unresolved):
                         abort(409, '本运行不可自动继续，请复核错误或覆盖状态')
-                    legacy = store.conn.execute("SELECT COUNT(*) FROM tasks WHERE run_id=? AND state='incomplete' AND reason IN ('nonmonotonic_declared_time','nonmonotonic_declared_time_across_pages')", (run_id,)).fetchone()[0]
-                    if legacy:
+                    if legacy_review_required(store.conn, run_id):
                         abort(409, '请先完成旧声明时间误停窗口的本地人工复核，再另行授权继续')
                     saved = normalize_config(json.loads(row['config_json']))
                     budget_keys = ('max_search_requests', 'max_runtime_minutes', 'max_unique_posts')
                     if {k:v for k,v in saved.items() if k not in budget_keys} != {k:v for k,v in config.items() if k not in budget_keys}:
                         abort(409, '研究配置已修改；请恢复原配置后继续，或创建新运行')
                     changes = {k:config[k] for k in budget_keys if config[k] != saved[k]}
+                    if same_run_unresolved:
+                        from .api import NetworkGate
+                        from .recovery import _run_frozen_plan_blockers
+                        from .scheduler import CIRCUIT_BREAKER_REASONS, circuit_resume_eligibility
+                        eligibility = circuit_resume_eligibility(store.conn, run_id)
+                        if not eligibility.get('eligible'):
+                            blockers = ','.join(eligibility.get('blockers') or [])
+                            abort(409, '熔断续采没有可继续的原运行工作：' + (blockers or 'no_resumable_work'))
+                        plan_blockers = _run_frozen_plan_blockers(store.conn, run_id)
+                        if plan_blockers:
+                            abort(409, '原运行冻结研究计划校验失败：' + ','.join(plan_blockers))
+                        if NetworkGate(private/'access.local.json').status().get('reason'):
+                            abort(409, '全局访问暂停仍有效；请先复核访问条件并显式解除，再预览并授权继续原运行')
                     if changes:
                         from .scheduler import extend_budget
                         extend_budget(store, run_id, **changes)
+                    if same_run_unresolved:
+                        details = {'previous_state': row['state'], 'previous_reason': row['reason'],
+                                   'authorization': 'explicit'}
+                        event_kind = 'circuit_breaker_resumed' if row['reason'] in CIRCUIT_BREAKER_REASONS else 'unresolved_windows_resumed'
+                        stamp = datetime.now(timezone.utc).isoformat()
+                        with store.conn:
+                            store.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                                (run_id, event_kind, stamp, json.dumps(details, sort_keys=True)))
                     if same_run_recovery:
                         from .api import NetworkGate
                         from .recovery import prepare_run_recovery
@@ -518,6 +550,7 @@ def create_app(root=None, api_factory=None):
                 gate = NetworkGate(private / 'access.local.json')
                 result['access'] = gate.status()
                 result['access'].update(recent_global_wait_count=gate._recent_global_wait_count(), global_hourly_wait_limit=5)
+                resume_status(conn, result.get('snapshot'), result['access'])
                 if conn and result.get('snapshot'):
                     cutoff = (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
                     count = conn.execute("""SELECT COUNT(*) FROM access_waits WHERE run_id=?
@@ -551,7 +584,7 @@ def create_app(root=None, api_factory=None):
                     result['active'] = active() and state['project'] == identity and state['run_id'] == run_id
                     if state['project'] == identity and state['run_id'] == run_id:
                         result['error'] = state['error']
-                    if result['snapshot']['state'] in ('failed','paused_access') and result['snapshot'].get('diagnostic'):
+                    if result['snapshot'].get('diagnostic'):
                         result['error'] = result['snapshot']['diagnostic']
                     if result['snapshot'].get('current_task'):
                         result['snapshot']['current_task'].pop('cursor', None)
@@ -560,7 +593,9 @@ def create_app(root=None, api_factory=None):
                     gate=NetworkGate(private/'access.local.json')
                     result['windows'] = window_diagnostics(conn, run_id)
                     result['quality'] = quality_summary(conn, run_id)
-                    result['recovery_tasks'] = recovery_candidates(conn, run_id, gate.status())
+                    access = gate.status()
+                    result['recovery_tasks'] = recovery_candidates(conn, run_id, access)
+                    resume_status(conn, result['snapshot'], access)
                     cutoff=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
                     result['wait_counters']={
                         'recent_global_wait_count':gate._recent_global_wait_count(),

@@ -494,3 +494,13 @@ def test_resumed_run_skips_exhausted_gap_and_continues_pending_windows(store):
     assert all(store.task(ids[q])['state']=='partitioned' for q in parents)
     assert all(store.task(ids[q])['state']=='empty_reported' for q in pending)
     assert result['state']=='completed_with_quality_warnings'
+
+
+def test_consumed_permit_rejects_without_rescanning_raw_pages(store,monkeypatch):
+    run,task,_=make_recoverable_run(store,pages=4)
+    prepare_run_recovery(store,run,confirmed=True,access_status={})
+    store.begin_attempt(task,uuid4().hex)
+    def unexpected_digest(*args):
+        pytest.fail('已消费的许可无需重新读取原始页')
+    monkeypatch.setattr('collector.recovery._run_recovery_evidence_digest',unexpected_digest)
+    assert approved_run_recovery(store,run) is None

@@ -788,8 +788,6 @@ def approved_run_recovery(store_or_connection, run_id):
         approved=json.loads(event['details_json'])
     except (TypeError,ValueError):
         return None
-    if approved.get('evidence_digest')!=_run_recovery_evidence_digest(conn,run_id):
-        return None
     target=approved.get('target')
     if not isinstance(target,dict) or not isinstance(target.get('task_id'),int):
         return None
@@ -802,6 +800,9 @@ def approved_run_recovery(store_or_connection, run_id):
         return None
     if (task['page_count']!=target.get('page_count') or cursor_hash(task['cursor'])!=target.get('cursor_hash') or
             target.get('page_number')!=task['page_count']+1):
+        return None
+    # Only a still-usable permit needs the full raw-page evidence digest.
+    if approved.get('evidence_digest')!=_run_recovery_evidence_digest(conn,run_id):
         return None
     if target.get('source_type')=='legacy_http200':
         error=conn.execute('''SELECT e.error_id,e.task_id,e.kind,e.attempt_id,d.diagnostic_json

@@ -11,12 +11,15 @@ from datetime import timezone as utc_timezone
 from .api import CollectorError, error_kind, retry_deadline
 from .diagnostics import exception_details, safe_diagnostic
 from .parser import URI, normalize_post, parse_time
-from .storage import cursor_hash, public_post
+from .storage import cursor_hash, now, public_post
 from .parser import json_value
 
 TERMINAL = {'complete_reported','empty_reported','exhausted_unverified','incomplete'}
 PARSE_RETRY_FAILURES = {'malformed_response','malformed_posts','malformed_hits_total',
                        'sdk_validation_error','response_decode_error'}
+TRANSIENT_TAIL_FAILURES = {'timeout','network','temporary_server','server_retry_wait'}
+TRANSIENT_TAIL_REVIEW_LIMIT_PER_RUN = 20
+TRANSIENT_TAIL_ATTEMPTS = 3
 DEFAULT_RUN_POLICY = {
     'schema': 2,
     'max_search_attempts': 3,
@@ -50,6 +53,42 @@ def normalize_run_policy(value):
     policy['unresolved_window_streak_limit'] = max(1, policy['unresolved_window_streak_limit'])
     policy['automatic_temporary_wait_recovery'] = value.get('automatic_temporary_wait_recovery') is True
     return policy
+
+
+def transient_tail_page_eligible(conn, task):
+    """A transient tail may reuse only a page whose three saved attempts were transient."""
+    page_number = task['page_count'] + 1
+    rows = conn.execute('''SELECT attempt_number,cursor_hash,request_category,error_kind,outcome FROM request_attempts
+        WHERE run_id=? AND task_id=? AND chain_generation=? AND page_number=? ORDER BY attempt_number''',
+        (task['run_id'], task['task_id'], task.get('chain_generation', 0), page_number)).fetchall()
+    return (len(rows) == TRANSIENT_TAIL_ATTEMPTS and
+            [row['attempt_number'] for row in rows] == list(range(1, TRANSIENT_TAIL_ATTEMPTS + 1)) and
+            all(row['cursor_hash'] == cursor_hash(task.get('cursor')) and row['request_category'] == 'search'
+                for row in rows) and
+            all(row['error_kind'] in TRANSIENT_TAIL_FAILURES and
+                row['outcome'] == 'retry_wait' for row in rows[:-1]) and
+            rows[-1]['error_kind'] in TRANSIENT_TAIL_FAILURES and rows[-1]['outcome'] == 'failed')
+
+
+def _has_current_circuit_continuation(conn, run_id):
+    if not conn.execute("SELECT 1 FROM runs WHERE run_id=? AND state='running'", (run_id,)).fetchone():
+        return False
+    resumed = conn.execute('''SELECT event_id,details_json FROM run_events
+        WHERE run_id=? AND kind IN ('circuit_breaker_resumed','unresolved_windows_resumed') ORDER BY event_id DESC LIMIT 1''',
+        (run_id,)).fetchone()
+    started = conn.execute('''SELECT details_json FROM run_events
+        WHERE run_id=? AND kind='circuit_breaker_resume_started' ORDER BY event_id DESC LIMIT 1''',
+        (run_id,)).fetchone()
+    if not resumed or not started:
+        return False
+    try:
+        authorization = json.loads(resumed['details_json'] or '{}')
+        consumed = json.loads(started['details_json'] or '{}')
+    except (TypeError, ValueError):
+        return False
+    return (authorization.get('authorization') == 'explicit' and
+            authorization.get('previous_state') == 'finished_with_unresolved_windows' and
+            consumed.get('resume_event_id') == resumed['event_id'])
 
 
 def _version(name):
@@ -140,7 +179,7 @@ def declared_time_key(value):
     return utc_second, fraction.group(1).rstrip('0') if fraction else ''
 
 
-def collect_task(store, api, task_id, study_start, study_end, timezone='America/New_York', max_search_requests=None, max_unique_posts=None, max_runtime_minutes=None, should_stop=lambda:False, page_size=100, sleep=time.sleep, max_pages=None, on_page=lambda:None, gate_should_stop=None, policy=None, recovery_continuation=None):
+def collect_task(store, api, task_id, study_start, study_end, timezone='America/New_York', max_search_requests=None, max_unique_posts=None, max_runtime_minutes=None, should_stop=lambda:False, page_size=100, sleep=time.sleep, max_pages=None, on_page=lambda:None, gate_should_stop=None, policy=None, recovery_continuation=None, allow_transient_tail=False):
     if not 1 <= page_size <= 100:
         raise ValueError('page_size 必须在1–100')
     for budget in (max_search_requests,max_unique_posts,max_runtime_minutes):
@@ -183,6 +222,22 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
         policy=normalize_run_policy(policy_row[0] if policy_row else None)
     else:
         policy=normalize_run_policy(policy)
+    transient_tail_identity=None
+    if allow_transient_tail:
+        tail_event_count=store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='transient_tail_review_started'",
+                                            (run_id,)).fetchone()[0]
+        tail_used=store.conn.execute("SELECT 1 FROM run_events WHERE run_id=? AND kind='transient_tail_review_started' AND json_valid(details_json) AND json_extract(details_json,'$.task_id')=? LIMIT 1",
+                                    (run_id,task_id)).fetchone()
+        policy_attempt_limit=policy['max_search_attempts']
+        if (max_pages != 1 or task['state'] != 'window_deferred' or
+                policy_attempt_limit not in (3,4) or
+                task['reason'] not in TRANSIENT_TAIL_FAILURES | {'search_attempt_limit_requires_review'} or
+                not _has_current_circuit_continuation(store.conn,run_id) or
+                not transient_tail_page_eligible(store.conn,task) or tail_used or
+                tail_event_count >= TRANSIENT_TAIL_REVIEW_LIMIT_PER_RUN):
+            return store.task(task_id)
+        transient_tail_identity=(task.get('chain_generation',0),task['page_count']+1,cursor_hash(task['cursor']))
+        policy=dict(policy,max_search_attempts=max(policy['max_search_attempts'],TRANSIENT_TAIL_ATTEMPTS+1))
     guard = getattr(api,'guard',None)
     if guard:
         guard.should_stop = gate_should_stop or should_stop
@@ -212,6 +267,8 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
         age = (datetime.now(utc_timezone.utc) - parse_time(run['started_at'])).total_seconds()
         exhausted = (max_search_requests is not None and run['search_requests'] >= max_search_requests) or (max_unique_posts is not None and store.valid_count(run_id) >= max_unique_posts) or (max_runtime_minutes is not None and age >= 60*max_runtime_minutes)
         if should_stop() or exhausted:
+            if transient_tail_identity and not committed:
+                break  # No attempt was reserved. Keep the deferred page eligible.
             store.set_state(task_id,'partial','budget_exhausted' if exhausted else 'paused_by_user')
             break
         params = dict(q=task['q'],since=task['since'],until=task['until'],sort='latest',limit=page_size)
@@ -230,8 +287,25 @@ def collect_task(store, api, task_id, study_start, study_end, timezone='America/
         same_recovery_page=recovery_target and current_recovery_identity==recovery_identity
         from .recovery import RecoveryPermitError
         try:
-            attempt=store.begin_attempt(task_id,attempt_id,
-                                        recovery_continuation=same_recovery_page and recovery_attempt_started)
+            if transient_tail_identity == current_recovery_identity and prior_attempts == TRANSIENT_TAIL_ATTEMPTS:
+                with store.transaction():
+                    if (not _has_current_circuit_continuation(store.conn,run_id) or
+                            not transient_tail_page_eligible(store.conn,task) or
+                            store.conn.execute("SELECT 1 FROM run_events WHERE run_id=? AND kind='transient_tail_review_started' AND json_valid(details_json) AND json_extract(details_json,'$.task_id')=? LIMIT 1",
+                                               (run_id,task_id)).fetchone() or
+                            store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='transient_tail_review_started'",
+                                               (run_id,)).fetchone()[0] >= TRANSIENT_TAIL_REVIEW_LIMIT_PER_RUN):
+                        return store.task(task_id)
+                    details=dict(task_id=task_id,reason=task['reason'],
+                                 chain_generation=task.get('chain_generation',0),page_number=task['page_count']+1,
+                                 cursor_hash=cursor_hash(task['cursor']),prior_attempt_count=prior_attempts)
+                    store.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                                       (run_id,'transient_tail_review_started',now(),json.dumps(details,sort_keys=True)))
+                    attempt=store.begin_attempt(task_id,attempt_id,
+                                                recovery_continuation=same_recovery_page and recovery_attempt_started)
+            else:
+                attempt=store.begin_attempt(task_id,attempt_id,
+                                            recovery_continuation=same_recovery_page and recovery_attempt_started)
         except RecoveryPermitError as exc:
             store.set_state(task_id,'failed',exc.safe_reason)
             break

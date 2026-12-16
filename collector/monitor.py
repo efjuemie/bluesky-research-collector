@@ -37,6 +37,7 @@ def light_snapshot(conn, run_id):
     """Small-table operational status. Never touches post or page evidence tables."""
     from .worker import normalize_run_policy
     from .storage import cursor_hash
+    from .scheduler import CIRCUIT_BREAKER_REASONS, circuit_resume_eligibility
     run = conn.execute('SELECT * FROM runs WHERE run_id=?', (run_id,)).fetchone()
     if not run:
         raise ValueError('未知运行ID')
@@ -52,14 +53,18 @@ def light_snapshot(conn, run_id):
         current.update(cursor_present=cursor is not None, cursor_hash=cursor_hash(cursor))
     wait = conn.execute("""SELECT wait_id,reason,deadline_utc,attempt_number,status
         FROM access_waits WHERE run_id=? AND status='waiting' ORDER BY wait_id DESC LIMIT 1""", (run_id,)).fetchone()
+    resumable_state = run['state'] == 'finished_with_unresolved_windows'
+    circuit = circuit_resume_eligibility(conn, run_id) if resumable_state else None
+    show_error = run['state'] in ('failed','paused_access') or (resumable_state and run['reason'] in CIRCUIT_BREAKER_REASONS)
     diagnostic = conn.execute("""SELECT d.diagnostic_json FROM error_details d JOIN errors e USING(error_id)
-        WHERE e.run_id=? ORDER BY error_id DESC LIMIT 1""", (run_id,)).fetchone()
+        WHERE e.run_id=? ORDER BY error_id DESC LIMIT 1""", (run_id,)).fetchone() if show_error else None
     return {'run_id': run_id, 'state': run['state'], 'reason': run['reason'],
             'started_at': run['started_at'], 'active_seconds': control['active_seconds'] if control else 0,
             'metrics': dict(metrics) if metrics else {}, 'current_task': current,
             'current_wait': dict(wait) if wait else None,
             'run_policy': normalize_run_policy(control['policy_json'] if control else None),
-            'diagnostic': json.loads(diagnostic[0]) if diagnostic and run['state'] in ('failed','paused_access') else None}
+            'diagnostic': json.loads(diagnostic[0]) if diagnostic else None,
+            'circuit_resume': circuit}
 
 
 def window_diagnostics(conn, run_id, limit=100, offset=0):
