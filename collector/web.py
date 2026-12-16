@@ -363,7 +363,7 @@ def create_app(root=None, api_factory=None):
                     run_id = initialize_run(store, config)
                 else:
                     row = store.conn.execute('SELECT r.state,r.reason,c.config_json FROM runs r JOIN run_control c USING(run_id) WHERE r.run_id=?', (run_id,)).fetchone()
-                    same_run_recovery = row is not None and row['state']=='failed' and row['reason'] in ('malformed_or_unknown_response','local_lock')
+                    same_run_recovery = row is not None and row['state']=='failed' and row['reason'] in ('malformed_or_unknown_response','local_lock','recovery_approval_required')
                     same_run_unresolved = row is not None and row['state']=='finished_with_unresolved_windows'
                     if row is None or (row['state'] not in ('pending', 'paused_manual', 'paused_budget', 'running', 'stopped', 'paused_access') and not (row['state'] == 'failed' and row['reason'] == 'authentication_401') and not same_run_recovery and not same_run_unresolved):
                         abort(409, '本运行不可自动继续，请复核错误或覆盖状态')
@@ -455,7 +455,7 @@ def create_app(root=None, api_factory=None):
             review_windows=sum(task['state'] in ('incomplete','exhausted_unverified','failed','window_deferred') for task in leaves)
             interrupted_ids={task['task_id'] for task in leaves if task['execution_state'] in ('interrupted','recovery_pending') or
                              task['state'] in ('partial','paused_access') or
-                             (task['state']=='failed' and task['reason']=='malformed_or_unknown_response')}
+                             (task['state']=='failed' and task['reason'] in ('malformed_or_unknown_response','local_lock','recovery_approval_required'))}
             parents={row[0] for row in conn.execute('''SELECT parent.task_id FROM tasks parent
                 WHERE parent.run_id=? AND EXISTS(SELECT 1 FROM task_plans child WHERE child.parent_task_id=parent.task_id)''',(run_id,))}
             skipped_ids.update(parents)
@@ -467,8 +467,8 @@ def create_app(root=None, api_factory=None):
                 review_windows=review_windows,
                 skipped_windows=len(skipped_ids),
                 config_match=not plan_blockers,
-                database_integrity_ok=conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok',
-                foreign_keys_clear=not bool(conn.execute('PRAGMA foreign_key_check').fetchone()),
+                database_integrity_ok='sqlite_integrity_failure' not in result['blockers'],
+                foreign_keys_clear='sqlite_foreign_key_failure' not in result['blockers'],
                 backup_status='not_required_read_only_preflight',
             )
             result['wait_counters']={

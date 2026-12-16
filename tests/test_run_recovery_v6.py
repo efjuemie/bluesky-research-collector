@@ -7,7 +7,8 @@ from uuid import uuid4
 import pytest
 
 from collector.parser import normalize_post
-from collector.recovery import _run_recovery_evidence_digest,approved_run_recovery,inspect_run_recovery,prepare_run_recovery
+from collector.recovery import (_run_recovery_evidence_digest,approved_run_recovery,inspect_run_recovery,
+                                prepare_run_recovery,release_recovery_attempt)
 from collector.scheduler import initialize_run,run_collection
 from collector.storage import Store,cursor_hash
 from collector.worker import collect_task
@@ -98,6 +99,38 @@ def make_stream_consumed_run(store,pages=11):
                 'search_http_attempt_count':1,'refresh_http_attempt_count':0,'login_http_attempt_count':0}
     store.record_error(run,task,'local_lock',diagnostic,attempt_id=attempt_id)
     return run,task,saved_cursor
+
+
+def make_historical_pause_run(store,pages=6,extra_keywords=()):
+    run=initialize_run(store,{'start_date':'2026-11-04','end_date':'2026-11-04','keywords':['fixture',*extra_keywords],
+                              'max_search_requests':100,'max_runtime_minutes':30})
+    task=store.conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND q='fixture'",(run,)).fetchone()[0]
+    saved_cursor=None
+    for page_number in range(1,pages+1):
+        raw=[_post(page_number)]
+        record=normalize_post(raw[0],START,END)
+        saved_cursor='opaque-cursor-%s'%page_number
+        store.record_page(task,[record],saved_cursor,21,
+                          hashlib.sha256(raw[0]['uri'].encode()).hexdigest(),raw_posts=raw)
+    attempt_id=uuid4().hex
+    store.begin_attempt(task,attempt_id)
+    store.update_attempt(attempt_id,'failed',error_kind='paused_by_user',
+                         exception_class='CollectorError',http_attempt_count=0,
+                         response_bytes=0,disposition='window_deferred')
+    diagnostic={'stage':'search','safe_error_kind':'malformed_or_unknown_response','http_status':None,
+                'request_category':None,'request_host':None,'request_path':None,
+                'exception_class':'CollectorError','exception_chain':['CollectorError'],
+                'phase':'http_before','response_bytes':0,'http_attempt_count':0,
+                'search_http_attempt_count':0,
+                'frames':[{'module':'collector.api','function':'before','line':328}]}
+    store.set_state(task,'failed','recovery_approval_required')
+    with store.conn:
+        store.conn.execute("UPDATE runs SET state='failed',reason='recovery_approval_required',search_requests=? WHERE run_id=?",
+                           (pages+1,run))
+        store.conn.execute('UPDATE request_metrics SET logical_search_calls=?,probe_search_calls=1,pagination_search_calls=? WHERE run_id=?',
+                           (pages+1,pages,run))
+    store.record_error(run,task,'malformed_or_unknown_response',diagnostic,attempt_id=attempt_id)
+    return run,task,saved_cursor,attempt_id
 
 
 class ResumeAPI:
@@ -202,6 +235,147 @@ def test_historical_stream_consumed_recovery_rejects_incomplete_evidence(store):
     assert 'unresolved_error_requires_review' in report['blockers']
 
 
+def test_historical_pause_before_http_recovers_only_current_saved_page(store):
+    run,task,saved_cursor,source_attempt=make_historical_pause_run(store)
+    access_status={'session_lock_available':True}
+    report=inspect_run_recovery(store,run,access_status=access_status)
+    assert report['eligible'],report['blockers']
+    assert report['target']['source_type']=='historical_pause_before_http'
+    assert report['target']['source_attempt_id']==source_attempt
+    assert report['target']['page_number']==7
+    source_error=report['target']['source_error_id']
+    original=tuple(store.conn.execute('SELECT * FROM errors WHERE error_id=?',(source_error,)).fetchone())
+
+    prepare_run_recovery(store,run,confirmed=True,access_status=access_status)
+    assert approved_run_recovery(store,run)==task
+    api=ResumeAPI({'posts':[_post(7)],'hitsTotal':21})
+    result=run_collection(store,api,run)
+    assert result['state']=='completed_with_quality_warnings'
+    assert len(api.calls)==1 and api.calls[0]['cursor']==saved_cursor
+    assert tuple(store.conn.execute('SELECT * FROM errors WHERE error_id=?',(source_error,)).fetchone())==original
+    resolved=store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='same_run_recovery_error_resolved'",(run,)).fetchone()
+    assert resolved and json.loads(resolved[0])['error_id']==source_error
+
+
+@pytest.mark.parametrize('mutation',[
+    "UPDATE request_attempts SET error_kind='malformed_or_unknown_response' WHERE error_kind='paused_by_user'",
+    "UPDATE request_attempts SET exception_class='ValueError' WHERE error_kind='paused_by_user'",
+    "UPDATE request_attempts SET http_status=200 WHERE error_kind='paused_by_user'",
+    "UPDATE request_attempts SET http_attempt_count=1 WHERE error_kind='paused_by_user'",
+    "UPDATE request_attempts SET http_attempt_count=NULL WHERE error_kind='paused_by_user'",
+    "UPDATE request_attempts SET response_bytes=1 WHERE error_kind='paused_by_user'",
+    "UPDATE request_attempts SET committed_page_id=(SELECT MIN(page_id) FROM page_audit) WHERE error_kind='paused_by_user'",
+    "UPDATE request_attempts SET cursor_hash='tampered' WHERE error_kind='paused_by_user'",
+    "UPDATE page_audit SET page_number=7 WHERE page_id=(SELECT MAX(page_id) FROM page_audit)",
+    "UPDATE errors SET attempt_id=NULL WHERE kind='malformed_or_unknown_response'",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.phase','http_response')",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.safe_error_kind','timeout')",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.exception_class','ValueError')",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.http_status',200)",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.http_attempt_count',1)",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.http_attempt_count',true)",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.search_http_attempt_count',true)",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.search_http_attempt_count',1)",
+    "UPDATE error_details SET diagnostic_json=json_remove(diagnostic_json,'$.http_attempt_count')",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.refresh_http_attempt_count',1)",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.login_http_attempt_count',true)",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.frames[0].function','search')",
+    "UPDATE error_details SET diagnostic_json=json_insert(diagnostic_json,'$.frames[#]',json('{\"module\":\"collector.worker\",\"function\":\"collect_task\",\"line\":999}'))",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.request_category','search')",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.request_host','api.bsky.app')",
+    "UPDATE error_details SET diagnostic_json=json_set(diagnostic_json,'$.exception_chain',json('[]'))",
+])
+def test_historical_pause_preflight_rejects_tampered_attempt_or_diagnostic(store,mutation):
+    run,_,_,_=make_historical_pause_run(store)
+    with store.conn:
+        store.conn.execute(mutation)
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert not report['eligible']
+    assert 'unresolved_error_requires_review' in report['blockers']
+
+
+@pytest.mark.parametrize('mutation',[
+    "UPDATE tasks SET reason='malformed_or_unknown_response' WHERE q='fixture'",
+    "UPDATE runs SET reason='malformed_or_unknown_response'",
+])
+def test_historical_pause_requires_recovery_approval_required_states(store,mutation):
+    run,_,_,_=make_historical_pause_run(store)
+    with store.conn:
+        store.conn.execute(mutation)
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert not report['eligible']
+    assert 'unresolved_error_requires_review' in report['blockers'] or 'run_failure_not_local_search_response' in report['blockers']
+
+
+@pytest.mark.parametrize('access_status',[{}, {'session_lock_available':False}])
+def test_historical_pause_requires_confirmed_session_lock_availability(store,access_status):
+    run,_,_,_=make_historical_pause_run(store)
+    report=inspect_run_recovery(store,run,access_status=access_status)
+    assert not report['eligible']
+    assert 'session_lock_status_not_confirmed' in report['blockers']
+
+
+def test_historical_pause_accepts_missing_optional_exception_chain(store):
+    run,_,_,_=make_historical_pause_run(store)
+    with store.conn:
+        store.conn.execute("UPDATE error_details SET diagnostic_json=json_remove(diagnostic_json,'$.exception_chain')")
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert report['eligible'],report['blockers']
+
+
+def test_historical_pause_accepts_omitted_optional_response_bytes(store):
+    run,_,_,_=make_historical_pause_run(store)
+    with store.conn:
+        store.conn.execute("UPDATE request_attempts SET response_bytes=NULL WHERE error_kind='paused_by_user'")
+        store.conn.execute("UPDATE error_details SET diagnostic_json=json_remove(diagnostic_json,'$.response_bytes')")
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert report['eligible'],report['blockers']
+
+
+def test_historical_pause_preflight_checks_other_recovery_approval_required_tasks(store):
+    run,_,_,_=make_historical_pause_run(store,extra_keywords=['other'])
+    other=store.conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND q='other'",(run,)).fetchone()[0]
+    store.set_state(other,'failed','recovery_approval_required')
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert not report['eligible']
+    assert 'failed_unknown_task_attempt_not_verified' in report['blockers']
+
+
+def test_recovery_preflight_allows_only_separately_deferred_verified_timeout_tail(store):
+    run,_,_,_=make_historical_pause_run(store,extra_keywords=['deferred'])
+    task=store.conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND q='deferred'",(run,)).fetchone()[0]
+    diagnostic={'stage':'search','safe_error_kind':'timeout','http_status':None,
+                'exception_class':'TimeoutException','http_attempt_count':1,
+                'response_bytes':0,'request_category':'search',
+                'request_path':'/xrpc/app.bsky.feed.searchPosts'}
+    attempts=[]
+    for index,kind in enumerate(('timeout','network','timeout')):
+        attempt_id=uuid4().hex
+        store.begin_attempt(task,attempt_id)
+        store.update_attempt(attempt_id,'failed' if index==2 else 'retry_wait',
+                             error_kind=kind,exception_class='TimeoutException',
+                             http_attempt_count=1,response_bytes=0)
+        store.record_error(run,task,kind,dict(diagnostic,safe_error_kind=kind),attempt_id=attempt_id)
+        attempts.append(attempt_id)
+    store.set_state(task,'window_deferred','timeout')
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert report['eligible'],report['blockers']
+
+    with store.conn:
+        store.conn.execute('UPDATE request_attempts SET cursor_hash=? WHERE attempt_id=?',('tampered',attempts[-1]))
+    report=inspect_run_recovery(store,run,access_status={'session_lock_available':True})
+    assert not report['eligible']
+    assert 'unresolved_error_requires_review' in report['blockers']
+
+    with store.conn:
+        store.conn.execute('UPDATE request_attempts SET cursor_hash=NULL WHERE attempt_id=?',(attempts[-1],))
+    prepare_run_recovery(store,run,confirmed=True,access_status={'session_lock_available':True})
+    assert approved_run_recovery(store,run) is not None
+    with store.conn:
+        store.conn.execute('UPDATE errors SET attempt_id=NULL WHERE attempt_id=?',(attempts[1],))
+    assert approved_run_recovery(store,run) is None
+
+
 def test_login_session_lock_error_does_not_invalidate_consumed_recovery_permit(store):
     run,task,_=make_recoverable_run(store,pages=4)
     prepare_run_recovery(store,run,confirmed=True,access_status={'session_lock_available':True})
@@ -227,6 +401,52 @@ def test_unconsumed_permit_survives_pre_request_pause_and_scheduler_resume(store
     attempt=store.conn.execute("SELECT attempt_id FROM request_attempts WHERE task_id=? AND page_number=5 ORDER BY attempt_number DESC LIMIT 1",(task,)).fetchone()
     consumed=store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='same_run_recovery_attempt_started'",(run,)).fetchone()
     assert attempt and consumed and json.loads(consumed[0])['attempt_id']==attempt['attempt_id']
+
+
+def test_recovery_permit_survives_verified_zero_http_pause_after_attempt_start(store):
+    run,task,saved_cursor=make_recoverable_run(store,pages=4)
+    prepare_run_recovery(store,run,confirmed=True,access_status={})
+    attempt_id=uuid4().hex
+    store.begin_attempt(task,attempt_id)
+    store.update_attempt(attempt_id,'paused',error_kind='paused_by_user',exception_class='CollectorError',
+                         http_attempt_count=0,response_bytes=0,disposition='paused_by_user')
+    diagnostic={'stage':'search','safe_error_kind':'paused_by_user','http_status':None,
+                'request_category':None,'request_host':None,'request_path':None,
+                'exception_class':'CollectorError','phase':'http_before',
+                'http_attempt_count':0,'search_http_attempt_count':0,'response_bytes':0,
+                'frames':[{'module':'collector.api','function':'before','line':328}]}
+    with store.transaction():
+        assert release_recovery_attempt(store.conn,attempt_id,diagnostic)
+    store.set_state(task,'partial','paused_by_user')
+    requests=store.conn.execute('SELECT search_requests FROM runs WHERE run_id=?',(run,)).fetchone()[0]
+    assert approved_run_recovery(store,run)==task
+
+    api=ResumeAPI({'posts':[_post(5)],'hitsTotal':21})
+    result=run_collection(store,api,run)
+    assert result['state']=='completed_with_quality_warnings'
+    assert len(api.calls)==1 and api.calls[0]['cursor']==saved_cursor
+    assert store.conn.execute('SELECT search_requests FROM runs WHERE run_id=?',(run,)).fetchone()[0]==requests+1
+    assert approved_run_recovery(store,run) is None
+
+
+def test_tampered_recovery_pause_release_does_not_reopen_permit(store):
+    run,task,_=make_recoverable_run(store,pages=4)
+    prepare_run_recovery(store,run,confirmed=True,access_status={})
+    attempt_id=uuid4().hex
+    store.begin_attempt(task,attempt_id)
+    store.update_attempt(attempt_id,'paused',error_kind='paused_by_user',exception_class='CollectorError',
+                         http_attempt_count=0,response_bytes=0,disposition='paused_by_user')
+    diagnostic={'stage':'search','safe_error_kind':'paused_by_user','http_status':None,
+                'request_category':None,'request_host':None,'request_path':None,
+                'exception_class':'CollectorError','phase':'http_before',
+                'http_attempt_count':0,'search_http_attempt_count':0,'response_bytes':0,
+                'frames':[{'module':'collector.api','function':'before','line':328}]}
+    with store.transaction():
+        assert release_recovery_attempt(store.conn,attempt_id,diagnostic)
+    store.set_state(task,'partial','paused_by_user')
+    with store.conn:
+        store.conn.execute("UPDATE request_attempts SET http_attempt_count=1 WHERE attempt_id=?",(attempt_id,))
+    assert approved_run_recovery(store,run) is None
 
 
 def test_pre_request_pause_then_changed_source_attempt_blocks_scheduler_resume(store):

@@ -14,6 +14,7 @@ BLOCKING_ERRORS = {'authentication_401','access_denied_403','rate_limited_429','
 EVENT = 'legacy_declared_time_review_approved'
 RUN_RECOVERY_EVENT = 'same_run_recovery_preflight_approved'
 RECOVERY_ATTEMPT_EVENT = 'same_run_recovery_attempt_started'
+RECOVERY_RELEASED_EVENT = 'same_run_recovery_attempt_released'
 RECOVERY_RESOLVED_EVENT = 'same_run_recovery_error_resolved'
 RECOVERY_DISPOSITION_EVENT = 'same_run_recovery_error_disposition'
 DEFERRED_ERROR_KINDS = {'invalid_cursor','invalid_parameters_400','malformed_response',
@@ -355,6 +356,15 @@ def _page_source_blockers(conn, run_id):
             if pages and generation==task.get('chain_generation',0):
                 if cursor_hash(task['cursor'])!=pages[-1]['output_cursor_hash']:
                     blockers.append('task_cursor_does_not_match_page_chain')
+        # The existing hits_task index supports one lookup per task. A page-only
+        # lookup would scan the entire project's hits for every saved page.
+        hits_by_page={}
+        hit_count=0
+        for hit in conn.execute('SELECT post_uri,run_id,page_id FROM post_hits WHERE task_id=?',(task['task_id'],)):
+            hit_count+=1
+            if hit['run_id']!=run_id:
+                blockers.append('page_hit_identity_mismatch')
+            hits_by_page.setdefault(hit['page_id'],set()).add(hit['post_uri'])
         seen=set()
         for page in all_pages:
             capture=conn.execute('SELECT raw_count FROM page_captures WHERE page_id=?',(page['page_id'],)).fetchone()
@@ -393,10 +403,7 @@ def _page_source_blockers(conn, run_id):
             fresh=set(page_uris)-seen
             if len(fresh)!=page['task_new']:
                 blockers.append('page_task_new_count_mismatch')
-            hit_rows=conn.execute('SELECT post_uri,task_id,run_id,page_id FROM post_hits WHERE page_id=?',(page['page_id'],)).fetchall()
-            actual={row['post_uri'] for row in hit_rows}
-            if any((row['task_id'],row['run_id'],row['page_id'])!=(page['task_id'],page['run_id'],page['page_id']) for row in hit_rows):
-                blockers.append('page_hit_identity_mismatch')
+            actual=hits_by_page.pop(page['page_id'],set())
             if fresh!=actual:
                 blockers.append('page_hit_rows_do_not_match_source')
             seen.update(page_uris)
@@ -407,14 +414,15 @@ def _page_source_blockers(conn, run_id):
                 attempt=conn.execute('SELECT committed_page_id,outcome,task_id,run_id,page_number,chain_generation FROM request_attempts WHERE attempt_id=?',(page['attempt_id'],)).fetchone()
                 if not attempt or attempt['committed_page_id']!=page['page_id'] or attempt['outcome']!='committed' or (attempt['task_id'],attempt['run_id'],attempt['page_number'],attempt['chain_generation'])!=(page['task_id'],page['run_id'],page['page_number'],page['chain_generation']):
                     blockers.append('page_attempt_link_mismatch')
-        hit_count=conn.execute('SELECT COUNT(*) FROM post_hits WHERE task_id=?',(task['task_id'],)).fetchone()[0]
+        if hits_by_page:
+            blockers.append('page_hit_identity_mismatch')
         if sum(page['task_new'] or 0 for page in all_pages)!=hit_count:
             blockers.append('task_hit_count_mismatch')
         if task['stored_keyword_q']!=task['q']:
             blockers.append('task_keyword_row_mismatch')
     identities=conn.execute('''SELECT h.task_id,h.run_id,h.page_id,p.task_id page_task,p.run_id page_run,t.run_id task_run
         FROM post_hits h LEFT JOIN page_audit p USING(page_id) LEFT JOIN tasks t USING(task_id)
-        WHERE h.run_id=? OR t.run_id=? OR p.run_id=?''',(run_id,run_id,run_id)).fetchall()
+        WHERE h.run_id=? OR t.run_id=? OR p.run_id=?''',(run_id,run_id,run_id))
     if any(row['page_id'] is None or row['task_id']!=row['page_task'] or row['run_id']!=row['page_run'] or row['run_id']!=row['task_run'] for row in identities):
         blockers.append('post_hit_run_task_page_identity_mismatch')
     missing_keyword=conn.execute('''SELECT 1 FROM post_hits h JOIN tasks t USING(task_id)
@@ -425,8 +433,9 @@ def _page_source_blockers(conn, run_id):
     return sorted(set(blockers))
 
 
-def _run_recovery_evidence_digest(conn, run_id):
+def _run_recovery_evidence_digest(conn, run_id, bind_attempts=False):
     digest=hashlib.sha256()
+    released_attempts=_released_recovery_attempt_ids(conn,run_id)
     config=conn.execute('SELECT c.hash,r.config_id,rc.config_json FROM runs r LEFT JOIN config_versions c USING(config_id) LEFT JOIN run_control rc USING(run_id) WHERE r.run_id=?',(run_id,)).fetchone()
     digest.update(json.dumps(tuple(config) if config else None,sort_keys=True,default=str).encode())
     for task in conn.execute('SELECT task_id,keyword_id,q,since,until,lang,page_count,cursor,hits_first,hits_last,chain_generation FROM tasks WHERE run_id=? ORDER BY task_id',(run_id,)):
@@ -442,12 +451,17 @@ def _run_recovery_evidence_digest(conn, run_id):
             source.update(record['record_json'].encode())
             source.update(b'\n')
         digest.update(source.digest())
-    for error in conn.execute('SELECT error_id,task_id,kind,created_at FROM errors WHERE run_id=? ORDER BY error_id',(run_id,)):
+    # Keep existing permits compatible. New historical-pause permits also bind
+    # each error to the exact attempt used to classify separate deferred pages.
+    fields='error_id,task_id,kind,created_at'+(',attempt_id' if bind_attempts else '')
+    for error in conn.execute('SELECT '+fields+' FROM errors WHERE run_id=? ORDER BY error_id',(run_id,)):
         row=dict(error)
         detail=conn.execute('SELECT diagnostic_json FROM error_details WHERE error_id=?',(error['error_id'],)).fetchone()
         try:
             diagnostic=json.loads(detail[0]) if detail else {}
         except (TypeError,ValueError):
+            diagnostic={}
+        if not isinstance(diagnostic,dict):
             diagnostic={}
         # A proven pre-HTTP session lock conflict cannot change the saved task page.
         # Excluding only this exact diagnostic keeps an existing page permit usable.
@@ -459,10 +473,19 @@ def _run_recovery_evidence_digest(conn, run_id):
             request_category,started_at,completed_at,http_status,outcome,error_kind,disposition,response_bytes,
             http_attempt_count,exception_class,field_path,error_type,retry_allowed,retry_count,next_retry_at,committed_page_id
         FROM request_attempts WHERE run_id=? ORDER BY started_at,attempt_number,attempt_id''',(run_id,)):
+        if attempt['attempt_id'] in released_attempts:
+            continue
         digest.update(json.dumps(tuple(attempt),sort_keys=True,separators=(',',':'),default=str).encode())
     for event in conn.execute('''SELECT event_id,kind,created_at,details_json FROM run_events
-        WHERE run_id=? AND kind IN (?,?,?) ORDER BY event_id''',
-        (run_id,RECOVERY_ATTEMPT_EVENT,RECOVERY_RESOLVED_EVENT,RECOVERY_DISPOSITION_EVENT)):
+        WHERE run_id=? AND kind IN (?,?,?,?) ORDER BY event_id''',
+        (run_id,RECOVERY_ATTEMPT_EVENT,RECOVERY_RELEASED_EVENT,RECOVERY_RESOLVED_EVENT,RECOVERY_DISPOSITION_EVENT)):
+        if event['kind'] in (RECOVERY_ATTEMPT_EVENT,RECOVERY_RELEASED_EVENT):
+            try:
+                details=json.loads(event['details_json'])
+            except (TypeError,ValueError):
+                details={}
+            if isinstance(details,dict) and details.get('attempt_id') in released_attempts:
+                continue
         digest.update(json.dumps(tuple(event),sort_keys=True,separators=(',',':'),default=str).encode())
     return digest.hexdigest()
 
@@ -474,6 +497,8 @@ def _resolved_error_evidence(conn, run_id):
         try:
             details=json.loads(event['details_json'])
         except (TypeError,ValueError):
+            continue
+        if not isinstance(details,dict):
             continue
         error_id=details.get('error_id')
         if isinstance(error_id,int) and not isinstance(error_id,bool):
@@ -504,17 +529,185 @@ def _resolved_error_evidence(conn, run_id):
 
 
 def _recovery_page_was_consumed(conn, run_id, task_id, generation, page_number, cursor_digest):
+    released=_released_recovery_attempt_ids(conn,run_id)
     for event in conn.execute('SELECT details_json FROM run_events WHERE run_id=? AND kind=? ORDER BY event_id',(run_id,RECOVERY_ATTEMPT_EVENT)):
         try:
             details=json.loads(event['details_json'])
         except (TypeError,ValueError):
             continue
+        if not isinstance(details,dict):
+            continue
         target=details.get('target')
         if not isinstance(target,dict):
             continue
         if (target.get('task_id'),target.get('chain_generation'),target.get('page_number'),target.get('cursor_hash')) == (task_id,generation,page_number,cursor_digest):
+            if details.get('attempt_id') in released:
+                continue
             return True
     return False
+
+
+def _pause_release_diagnostic_valid(diagnostic):
+    if not isinstance(diagnostic,dict):
+        return False
+    from .diagnostics import is_pause_before_http_diagnostic
+    if (diagnostic.get('stage')!='search' or diagnostic.get('safe_error_kind')!='paused_by_user' or
+            not is_pause_before_http_diagnostic(diagnostic) or not _last_pause_gate_frame(diagnostic)):
+        return False
+    if diagnostic.get('exception_chain') not in (None,['CollectorError']):
+        return False
+    if any(diagnostic.get(key) is not None for key in ('request_category','request_host','request_path')):
+        return False
+    return all(value is None or type(value) is int and value>=0 for value in
+               (diagnostic.get('refresh_http_attempt_count'),diagnostic.get('login_http_attempt_count')))
+
+
+def _last_pause_gate_frame(diagnostic):
+    frames=diagnostic.get('frames') if isinstance(diagnostic,dict) else None
+    if not isinstance(frames,list) or not frames or not isinstance(frames[-1],dict):
+        return False
+    frame=frames[-1]
+    line=frame.get('line')
+    return (frame.get('module')=='collector.api' and frame.get('function')=='before' and
+            ('line' not in frame or type(line) is int and line>0))
+
+
+def _event_rows_for_attempt(conn, run_id, kind, attempt_id):
+    return conn.execute('''SELECT event_id,details_json FROM run_events WHERE run_id=? AND kind=?
+        AND CASE WHEN json_valid(details_json) THEN json_extract(details_json,'$.attempt_id') END=? ORDER BY event_id''',
+        (run_id,kind,attempt_id)).fetchall()
+
+
+def _released_pause_matches(conn, run_id, start, release):
+    try:
+        started=json.loads(start['details_json'])
+    except (TypeError,ValueError):
+        return False
+    if isinstance(release,dict):
+        released=release
+        release_event_id=None
+    else:
+        try:
+            released=json.loads(release['details_json'])
+        except (TypeError,ValueError):
+            return False
+        release_event_id=release['event_id']
+    if (not isinstance(started,dict) or set(started)!={'approval_event_id','attempt_id','target'} or
+            not isinstance(released,dict) or set(released)!={'attempt_id','diagnostic'} or
+            not isinstance(started.get('attempt_id'),str) or released.get('attempt_id')!=started['attempt_id']):
+        return False
+    approval_id,target=started.get('approval_event_id'),started.get('target')
+    if (type(approval_id) is not int or approval_id>=start['event_id'] or
+            release_event_id is not None and start['event_id']>=release_event_id or
+            not isinstance(target,dict)):
+        return False
+    approval=conn.execute('SELECT details_json FROM run_events WHERE run_id=? AND event_id=? AND kind=?',
+                          (run_id,approval_id,RUN_RECOVERY_EVENT)).fetchone()
+    try:
+        approved=json.loads(approval['details_json']) if approval else {}
+    except (TypeError,ValueError):
+        approved={}
+    if not isinstance(approved,dict) or approved.get('target')!=target:
+        return False
+    attempt=conn.execute('SELECT * FROM request_attempts WHERE attempt_id=? AND run_id=?',
+                         (started['attempt_id'],run_id)).fetchone()
+    task_id,page,generation,digest=(target.get(key) for key in ('task_id','page_number','chain_generation','cursor_hash'))
+    if (not attempt or type(task_id) is not int or type(page) is not int or type(generation) is not int or
+            (attempt['task_id'],attempt['page_number'],attempt['chain_generation'],attempt['cursor_hash'])!=
+            (task_id,page,generation,digest) or attempt['request_category']!='search' or
+            attempt['outcome']!='paused' or attempt['error_kind']!='paused_by_user' or
+            attempt['disposition']!='paused_by_user' or attempt['exception_class']!='CollectorError' or
+            attempt['http_status'] is not None or type(attempt['http_attempt_count']) is not int or
+            attempt['http_attempt_count']!=0 or attempt['response_bytes'] not in (None,0) or
+            attempt['committed_page_id'] is not None):
+        return False
+    current=conn.execute('SELECT page_count,cursor,chain_generation FROM tasks WHERE task_id=? AND run_id=?',
+                         (task_id,run_id)).fetchone()
+    if (not current or current['page_count']+1!=page or current['chain_generation']!=generation or
+            cursor_hash(current['cursor'])!=digest or
+            conn.execute('SELECT 1 FROM page_audit WHERE task_id=? AND chain_generation=? AND page_number=? LIMIT 1',
+                         (task_id,generation,page)).fetchone() or
+            conn.execute('SELECT 1 FROM errors WHERE attempt_id=? LIMIT 1',(started['attempt_id'],)).fetchone()):
+        return False
+    return _pause_release_diagnostic_valid(released.get('diagnostic'))
+
+
+def _released_recovery_attempt_ids(conn, run_id):
+    releases=conn.execute('SELECT event_id,details_json FROM run_events WHERE run_id=? AND kind=? ORDER BY event_id',
+                          (run_id,RECOVERY_RELEASED_EVENT)).fetchall()
+    if not releases:
+        return set()
+    valid=set()
+    counts={}
+    for row in releases:
+        try:
+            attempt_id=json.loads(row['details_json']).get('attempt_id')
+        except (TypeError,ValueError,AttributeError):
+            continue
+        if isinstance(attempt_id,str):
+            counts[attempt_id]=counts.get(attempt_id,0)+1
+            if counts[attempt_id]>1:
+                valid.discard(attempt_id)
+                continue
+            starts=_event_rows_for_attempt(conn,run_id,RECOVERY_ATTEMPT_EVENT,attempt_id)
+            if len(starts)==1 and _released_pause_matches(conn,run_id,starts[0],row):
+                valid.add(attempt_id)
+    return valid
+
+
+def _latest_unreleased_search_attempt(conn, run_id, task_id, generation, page_number):
+    released=_released_recovery_attempt_ids(conn,run_id)
+    for row in conn.execute('''SELECT attempt_id FROM request_attempts WHERE run_id=? AND task_id=?
+        AND chain_generation=? AND page_number=? AND request_category='search'
+        ORDER BY started_at DESC,attempt_number DESC''',(run_id,task_id,generation,page_number)):
+        if row['attempt_id'] not in released:
+            return row['attempt_id']
+    return None
+
+
+def release_recovery_attempt(conn, attempt_id, diagnostic):
+    """Release an approved page permit only for a verified pause before HTTP."""
+    attempt=conn.execute('SELECT run_id FROM request_attempts WHERE attempt_id=?',(attempt_id,)).fetchone()
+    if not attempt or not _pause_release_diagnostic_valid(diagnostic):
+        return False
+    run_id=attempt['run_id']
+    starts=_event_rows_for_attempt(conn,run_id,RECOVERY_ATTEMPT_EVENT,attempt_id)
+    if _event_rows_for_attempt(conn,run_id,RECOVERY_RELEASED_EVENT,attempt_id):
+        return attempt_id in _released_recovery_attempt_ids(conn,run_id)
+    if len(starts)!=1:
+        return False
+    # Keep only safe, stable fields from the diagnostic in the event.
+    fields=('stage','safe_error_kind','http_status','request_category','request_host','request_path',
+            'exception_class','phase','http_attempt_count','search_http_attempt_count','response_bytes',
+            'refresh_http_attempt_count','login_http_attempt_count','exception_chain')
+    saved={key:diagnostic[key] for key in fields if key in diagnostic}
+    frames=[]
+    for frame in diagnostic['frames'][-8:]:
+        if not isinstance(frame,dict):
+            continue
+        module,function=frame.get('module'),frame.get('function')
+        if (not isinstance(module,str) or not re.fullmatch(r'[A-Za-z0-9_.]{1,100}',module) or
+                not isinstance(function,str) or not re.fullmatch(r'[A-Za-z0-9_]{1,80}',function)):
+            continue
+        item={'module':module,'function':function}
+        if type(frame.get('line')) is int and frame['line']>0:
+            item['line']=frame['line']
+        frames.append(item)
+    saved['frames']=frames
+    release={'attempt_id':attempt_id,'diagnostic':saved}
+    start=starts[0]
+    try:
+        started=json.loads(start['details_json'])
+    except (TypeError,ValueError):
+        return False
+    approval_id=started.get('approval_event_id') if isinstance(started,dict) else None
+    if type(approval_id) is not int or approval_id>=start['event_id']:
+        return False
+    if not _released_pause_matches(conn,run_id,start,release):
+        return False
+    conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
+                 (run_id,RECOVERY_RELEASED_EVENT,now(),json.dumps(release,sort_keys=True,separators=(',',':'))))
+    return True
 
 
 def _session_lock_error(diagnostic):
@@ -562,11 +755,8 @@ def _legacy_stream_consumed_for_error(conn, run_id, task, error, diagnostic):
         return None
     if _recovery_page_was_consumed(conn,run_id,task['task_id'],generation,page_number,digest):
         return None
-    latest=conn.execute('''SELECT attempt_id FROM request_attempts WHERE run_id=? AND task_id=?
-        AND chain_generation=? AND page_number=? AND request_category='search'
-        ORDER BY started_at DESC,attempt_number DESC LIMIT 1''',
-        (run_id,task['task_id'],generation,page_number)).fetchone()
-    if not latest or latest['attempt_id']!=attempt['attempt_id']:
+    latest=_latest_unreleased_search_attempt(conn,run_id,task['task_id'],generation,page_number)
+    if latest!=attempt['attempt_id']:
         return None
     return dict(source_type='historical_stream_consumed',source_attempt_id=attempt['attempt_id'],
                 source_error_id=error['error_id'],chain_generation=generation,page_number=page_number,
@@ -580,6 +770,8 @@ def _recovery_approval_for_page(conn, task):
         try:
             details=json.loads(row['details_json'])
         except (TypeError,ValueError):
+            continue
+        if not isinstance(details,dict):
             continue
         target=details.get('target')
         if isinstance(target,dict) and (target.get('task_id'),target.get('page_number')) == (task['task_id'],page_number):
@@ -597,6 +789,8 @@ def _unresolved_recovery_source_for_page(conn, task):
         try:
             diagnostic=json.loads(error['diagnostic_json']) if error['diagnostic_json'] else {}
         except (TypeError,ValueError):
+            diagnostic={}
+        if not isinstance(diagnostic,dict):
             diagnostic={}
         source=_recovery_attempt_for_error(conn,task['run_id'],task,error,diagnostic)
         if source and (source['chain_generation'],source['page_number'],source['cursor_hash']) == (
@@ -628,8 +822,56 @@ def _legacy_http200_for_error(run_id, task, error, diagnostic):
                 cursor_hash=cursor_hash(task['cursor']),attempt_number=None)
 
 
+def _historical_pause_before_http_for_error(conn, run_id, task, error, diagnostic, attempt):
+    """Recognize one historical user pause recorded under an unknown-response error."""
+    if (not isinstance(diagnostic,dict) or error['kind']!='malformed_or_unknown_response' or
+            not error['attempt_id']):
+        return None
+    from .diagnostics import is_pause_before_http_diagnostic
+    if (diagnostic.get('stage')!='search' or
+            diagnostic.get('safe_error_kind')!='malformed_or_unknown_response' or
+            diagnostic.get('exception_class')!='CollectorError' or
+            not is_pause_before_http_diagnostic(diagnostic) or not _last_pause_gate_frame(diagnostic)):
+        return None
+    exception_chain=diagnostic.get('exception_chain')
+    if exception_chain is not None and exception_chain!=['CollectorError']:
+        return None
+    for key in ('refresh_http_attempt_count','login_http_attempt_count'):
+        value=diagnostic.get(key)
+        if value is not None and (type(value) is not int or value!=0):
+            return None
+    if any(diagnostic.get(key) is not None for key in ('request_category','request_host','request_path')):
+        return None
+    page_number=task['page_count']+1
+    generation=task.get('chain_generation',0)
+    digest=cursor_hash(task['cursor'])
+    if (not attempt or (attempt['run_id'],attempt['task_id'])!=(run_id,task['task_id']) or
+            attempt['request_category']!='search' or attempt['page_number']!=page_number or
+            attempt['chain_generation']!=generation or attempt['cursor_hash']!=digest or
+            attempt['outcome']!='failed' or attempt['error_kind']!='paused_by_user' or
+            attempt['exception_class']!='CollectorError' or attempt['http_status'] is not None or
+            type(attempt['http_attempt_count']) is not int or attempt['http_attempt_count']!=0 or
+            not (attempt['response_bytes'] is None or type(attempt['response_bytes']) is int and attempt['response_bytes']==0) or
+            attempt['committed_page_id'] is not None):
+        return None
+    if conn.execute('''SELECT 1 FROM page_audit WHERE run_id=? AND task_id=?
+        AND chain_generation=? AND page_number=? LIMIT 1''',
+        (run_id,task['task_id'],generation,page_number)).fetchone():
+        return None
+    if _recovery_page_was_consumed(conn,run_id,task['task_id'],generation,page_number,digest):
+        return None
+    latest=_latest_unreleased_search_attempt(conn,run_id,task['task_id'],generation,page_number)
+    if latest!=attempt['attempt_id']:
+        return None
+    return dict(source_type='historical_pause_before_http',source_attempt_id=attempt['attempt_id'],
+                source_error_id=error['error_id'],chain_generation=generation,page_number=page_number,
+                cursor_hash=digest,attempt_number=attempt['attempt_number'])
+
+
 def _recovery_attempt_for_error(conn, run_id, task, error, diagnostic):
-    """Match one latest, unobserved ValueError to the exact uncommitted cursor."""
+    """Match one latest, unobserved error to the exact uncommitted cursor."""
+    if not isinstance(diagnostic,dict):
+        return None
     if error['kind']=='local_lock':
         return _legacy_stream_consumed_for_error(conn,run_id,task,error,diagnostic)
     if error['kind']!='malformed_or_unknown_response':
@@ -639,6 +881,8 @@ def _recovery_attempt_for_error(conn, run_id, task, error, diagnostic):
     attempt=conn.execute('SELECT * FROM request_attempts WHERE attempt_id=?',(error['attempt_id'],)).fetchone()
     if not attempt or (attempt['run_id'],attempt['task_id'])!=(run_id,task['task_id']):
         return None
+    if attempt['error_kind']=='paused_by_user':
+        return _historical_pause_before_http_for_error(conn,run_id,task,error,diagnostic,attempt)
     page_number=task['page_count']+1
     if (attempt['request_category']!='search' or attempt['page_number']!=page_number or
             attempt['chain_generation']!=task['chain_generation'] or
@@ -649,11 +893,8 @@ def _recovery_attempt_for_error(conn, run_id, task, error, diagnostic):
         return None
     if _recovery_page_was_consumed(conn,run_id,task['task_id'],task['chain_generation'],page_number,cursor_hash(task['cursor'])):
         return None
-    latest=conn.execute('''SELECT attempt_id FROM request_attempts WHERE run_id=? AND task_id=?
-        AND chain_generation=? AND page_number=? AND request_category='search'
-        ORDER BY started_at DESC,attempt_number DESC LIMIT 1''',
-        (run_id,task['task_id'],task['chain_generation'],page_number)).fetchone()
-    if not latest or latest['attempt_id']!=attempt['attempt_id']:
+    latest=_latest_unreleased_search_attempt(conn,run_id,task['task_id'],task['chain_generation'],page_number)
+    if latest!=attempt['attempt_id']:
         return None
     if (diagnostic.get('stage')!='search' or diagnostic.get('safe_error_kind')!='malformed_or_unknown_response' or
             diagnostic.get('exception_class')!='ValueError' or diagnostic.get('http_status') is not None or
@@ -665,6 +906,23 @@ def _recovery_attempt_for_error(conn, run_id, task, error, diagnostic):
     return dict(source_type='unknown_zero_value_error',source_attempt_id=attempt['attempt_id'],source_error_id=error['error_id'],
                 chain_generation=attempt['chain_generation'],page_number=attempt['page_number'],
                 cursor_hash=attempt['cursor_hash'],attempt_number=attempt['attempt_number'])
+
+
+def _separate_deferred_transport_error(conn, run_id, error):
+    """Leave independently deferred windows pending for their own bounded tail review."""
+    if error['kind'] not in ('timeout','network') or not error['attempt_id']:
+        return False
+    task=conn.execute("""SELECT t.* FROM tasks t JOIN request_attempts a USING(run_id,task_id)
+        WHERE t.run_id=? AND t.task_id=? AND t.state='window_deferred'
+        AND t.reason IN ('timeout','network') AND t.reason=(
+            SELECT error_kind FROM request_attempts WHERE run_id=t.run_id AND task_id=t.task_id
+            AND chain_generation=t.chain_generation AND page_number=t.page_count+1
+            AND outcome='failed' ORDER BY attempt_number DESC LIMIT 1)
+        AND a.attempt_id=? AND a.error_kind=? AND a.chain_generation=t.chain_generation
+        AND a.page_number=t.page_count+1 AND a.committed_page_id IS NULL""",
+        (run_id,error['task_id'],error['attempt_id'],error['kind'])).fetchone()
+    from .worker import transient_tail_page_eligible
+    return task is not None and transient_tail_page_eligible(conn,dict(task))
 
 
 def inspect_run_recovery(store_or_connection, run_id, access_status=None):
@@ -701,6 +959,9 @@ def inspect_run_recovery(store_or_connection, run_id, access_status=None):
         errors_by_task.setdefault(error['task_id'],[]).append(error)
         if error['error_id'] in resolved:
             continue
+        if (run['reason']=='recovery_approval_required' and
+                _separate_deferred_transport_error(conn,run_id,error)):
+            continue
         if error['kind'] in DEFERRED_ERROR_KINDS:
             continue
         if error['kind'] not in ('malformed_or_unknown_response','local_lock'):
@@ -715,13 +976,18 @@ def inspect_run_recovery(store_or_connection, run_id, access_status=None):
             diagnostic=json.loads(error['diagnostic_json']) if error['diagnostic_json'] else {}
         except (TypeError,ValueError):
             diagnostic={}
+        if not isinstance(diagnostic,dict):
+            diagnostic={}
         source=_recovery_attempt_for_error(conn,run_id,task,error,diagnostic)
-        failed_source=(task['state']=='failed' and task['reason']==error['kind'])
+        if source and source.get('source_type')=='historical_pause_before_http':
+            failed_source=(task['state']=='failed' and task['reason']=='recovery_approval_required')
+        else:
+            failed_source=(task['state']=='failed' and task['reason']==error['kind'])
         if not failed_source or source is None:
             blockers.append('unresolved_error_requires_review')
             continue
         candidates.append({'task':task,'error':error,'source':source})
-    for task_row in conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND state='failed' AND reason IN ('malformed_or_unknown_response','local_lock')",(run_id,)):
+    for task_row in conn.execute("SELECT task_id FROM tasks WHERE run_id=? AND state='failed' AND reason IN ('malformed_or_unknown_response','local_lock','recovery_approval_required')",(run_id,)):
         task_id=task_row['task_id']
         if not any(candidate['task']['task_id']==task_id for candidate in candidates):
             blockers.append('failed_unknown_task_attempt_not_verified')
@@ -738,6 +1004,9 @@ def inspect_run_recovery(store_or_connection, run_id, access_status=None):
             if other_attempt and (other_attempt['page_number'],other_attempt['chain_generation'])==(source['page_number'],source['chain_generation']):
                 blockers.append('target_page_has_other_unresolved_error')
         blockers.extend(_plan_blockers(conn,task))
+        if source.get('source_type')=='historical_pause_before_http' and (
+                access_status is None or access_status.get('session_lock_available') is not True):
+            blockers.append('session_lock_status_not_confirmed')
         pages=[dict(row) for row in conn.execute('SELECT page_number,input_cursor_hash,output_cursor_hash,anomaly FROM page_audit WHERE task_id=? AND chain_generation=? ORDER BY page_number',(task['task_id'],task['chain_generation']))]
         if len(pages)!=task['page_count'] or [p['page_number'] for p in pages]!=list(range(1,len(pages)+1)):
             blockers.append('task_page_count_or_sequence_mismatch')
@@ -766,10 +1035,11 @@ def inspect_run_recovery(store_or_connection, run_id, access_status=None):
         blockers.append('run_search_count_mismatch')
     failure_matches_target=(run['state']=='failed' and target is not None and (
         run['reason']=='malformed_or_unknown_response' and target.get('source_type') in ('legacy_http200','unknown_zero_value_error') or
+        run['reason']=='recovery_approval_required' and target.get('source_type')=='historical_pause_before_http' or
         run['reason']=='local_lock' and target.get('source_type')=='historical_stream_consumed'))
     if not failure_matches_target:
         blockers.append('run_failure_not_local_search_response')
-    digest=_run_recovery_evidence_digest(conn,run_id)
+    digest=_run_recovery_evidence_digest(conn,run_id, bool(target and target['source_type']=='historical_pause_before_http'))
     return {'run_id':run_id,'eligible':not blockers,'blockers':sorted(set(blockers)),
             'target':target,'recovery_mode':'saved_page_retry',
             'deferred_task_count':sum(1 for row in conn.execute("SELECT state,reason FROM tasks WHERE run_id=?",(run_id,)) if row['state']=='failed' and row['reason'] in DEFERRED_ERROR_KINDS),
@@ -788,8 +1058,10 @@ def approved_run_recovery(store_or_connection, run_id):
         approved=json.loads(event['details_json'])
     except (TypeError,ValueError):
         return None
+    if not isinstance(approved,dict):
+        return None
     target=approved.get('target')
-    if not isinstance(target,dict) or not isinstance(target.get('task_id'),int):
+    if not isinstance(target,dict) or type(target.get('task_id')) is not int:
         return None
     if _recovery_page_was_consumed(conn,run_id,target['task_id'],target.get('chain_generation'),
                                    target.get('page_number'),target.get('cursor_hash')):
@@ -802,7 +1074,7 @@ def approved_run_recovery(store_or_connection, run_id):
             target.get('page_number')!=task['page_count']+1):
         return None
     # Only a still-usable permit needs the full raw-page evidence digest.
-    if approved.get('evidence_digest')!=_run_recovery_evidence_digest(conn,run_id):
+    if approved.get('evidence_digest')!=_run_recovery_evidence_digest(conn,run_id,target.get('source_type')=='historical_pause_before_http'):
         return None
     if target.get('source_type')=='legacy_http200':
         error=conn.execute('''SELECT e.error_id,e.task_id,e.kind,e.attempt_id,d.diagnostic_json
@@ -812,6 +1084,8 @@ def approved_run_recovery(store_or_connection, run_id):
         try:
             diagnostic=json.loads(error['diagnostic_json']) if error and error['diagnostic_json'] else {}
         except (TypeError,ValueError):
+            diagnostic={}
+        if not isinstance(diagnostic,dict):
             diagnostic={}
         legacy=_legacy_http200_for_error(run_id,dict(task),error,diagnostic) if error else None
         if (not legacy or target.get('source_attempt_id') is not None or
@@ -827,8 +1101,29 @@ def approved_run_recovery(store_or_connection, run_id):
             diagnostic=json.loads(error['diagnostic_json']) if error and error['diagnostic_json'] else {}
         except (TypeError,ValueError):
             diagnostic={}
+        if not isinstance(diagnostic,dict):
+            diagnostic={}
         source=_legacy_stream_consumed_for_error(conn,run_id,dict(task),error,diagnostic) if error else None
         if (not source or source['source_attempt_id']!=target.get('source_attempt_id') or
+                (source['page_number'],source['chain_generation'],source['cursor_hash']) !=
+                (target.get('page_number'),target.get('chain_generation'),target.get('cursor_hash'))):
+            return None
+    elif target.get('source_type')=='historical_pause_before_http':
+        error=conn.execute('''SELECT e.error_id,e.task_id,e.kind,e.attempt_id,d.diagnostic_json
+            FROM errors e LEFT JOIN error_details d USING(error_id)
+            WHERE e.error_id=? AND e.run_id=? AND e.task_id=?''',
+            (target.get('source_error_id'),run_id,target['task_id'])).fetchone()
+        try:
+            diagnostic=json.loads(error['diagnostic_json']) if error and error['diagnostic_json'] else {}
+        except (TypeError,ValueError):
+            diagnostic={}
+        if not isinstance(diagnostic,dict):
+            diagnostic={}
+        source_attempt=conn.execute('SELECT * FROM request_attempts WHERE attempt_id=?',
+                                    (target.get('source_attempt_id'),)).fetchone()
+        source=_historical_pause_before_http_for_error(conn,run_id,dict(task),error,diagnostic,source_attempt) if error else None
+        if (not source or error['attempt_id']!=target.get('source_attempt_id') or
+                source['source_error_id']!=target.get('source_error_id') or
                 (source['page_number'],source['chain_generation'],source['cursor_hash']) !=
                 (target.get('page_number'),target.get('chain_generation'),target.get('cursor_hash'))):
             return None

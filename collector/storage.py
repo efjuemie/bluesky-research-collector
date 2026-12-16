@@ -112,6 +112,99 @@ def cursor_hash(value):
     return hashlib.sha256(value.encode()).hexdigest() if value else None
 
 
+def is_zero_http_user_pause(conn, attempt):
+    """Identify a current pause marker or a fully evidenced historical pause."""
+    from .diagnostics import is_pause_before_http_diagnostic
+    zero_http_pause=(attempt['request_category']=='search' and attempt['error_kind']=='paused_by_user' and
+                     attempt['http_status'] is None and type(attempt['http_attempt_count']) is int and
+                     attempt['http_attempt_count']==0 and attempt['exception_class']=='CollectorError')
+    if not zero_http_pause:
+        return False
+    if (zero_http_pause and attempt['outcome']=='paused' and attempt['disposition']=='paused_by_user'):
+        return type(attempt['response_bytes']) is int and attempt['response_bytes']==0
+    if (attempt['outcome']!='failed' or attempt['response_bytes'] is not None and
+            (type(attempt['response_bytes']) is not int or attempt['response_bytes']!=0)):
+        return False
+    error=conn.execute('''SELECT e.kind,d.diagnostic_json FROM errors e JOIN error_details d USING(error_id)
+        WHERE e.attempt_id=? ORDER BY e.error_id DESC LIMIT 1''',(attempt['attempt_id'],)).fetchone()
+    if not error or error['kind']!='malformed_or_unknown_response':
+        return False
+    try:
+        diagnostic=json.loads(error['diagnostic_json'])
+    except (TypeError,ValueError):
+        return False
+    return is_pause_before_http_diagnostic(diagnostic)
+
+
+def real_search_attempt_count(conn, run_id, task_id, chain_generation, page_number):
+    """Count real search attempts, omitting proven zero-HTTP user pauses."""
+    rows=conn.execute('''SELECT a.*
+        FROM request_attempts a WHERE a.run_id=? AND a.task_id=? AND a.chain_generation=? AND a.page_number=?
+        ORDER BY a.attempt_number''',(run_id,task_id,chain_generation,page_number)).fetchall()
+    return sum(not is_zero_http_user_pause(conn,row) for row in rows)
+
+
+def transient_tail_attempt_released(conn, run_id, attempt_id):
+    """Verify that one controlled-tail reservation ended before any HTTP send."""
+    from .diagnostics import is_pause_before_http_diagnostic
+    starts=conn.execute('''SELECT event_id,details_json FROM run_events WHERE run_id=?
+        AND kind='transient_tail_review_started' AND json_valid(details_json)
+        AND json_extract(details_json,'$.attempt_id')=?''',(run_id,attempt_id)).fetchall()
+    releases=conn.execute('''SELECT event_id,details_json FROM run_events WHERE run_id=?
+        AND kind='transient_tail_review_released' AND json_valid(details_json)
+        AND json_extract(details_json,'$.attempt_id')=?''',(run_id,attempt_id)).fetchall()
+    if len(starts)!=1 or len(releases)!=1 or releases[0]['event_id']<=starts[0]['event_id']:
+        return False
+    try:
+        start=json.loads(starts[0]['details_json'])
+        release=json.loads(releases[0]['details_json'])
+    except (TypeError,ValueError):
+        return False
+    attempt=conn.execute('SELECT * FROM request_attempts WHERE attempt_id=?',(attempt_id,)).fetchone()
+    return bool(attempt and is_zero_http_user_pause(conn,attempt) and
+        (attempt['run_id'],attempt['task_id'],attempt['chain_generation'],attempt['page_number'],attempt['cursor_hash']) ==
+        (run_id,start.get('task_id'),start.get('chain_generation'),start.get('page_number'),start.get('cursor_hash')) and
+        is_pause_before_http_diagnostic(release.get('diagnostic')))
+
+
+def active_transient_tail_reviews(conn, run_id, task_id=None):
+    """Return started tail reviews whose one network attempt was not released."""
+    sql='''SELECT details_json FROM run_events WHERE run_id=? AND kind='transient_tail_review_started'
+        ORDER BY event_id'''
+    rows=conn.execute(sql,(run_id,)).fetchall()
+    active=[]
+    for row in rows:
+        try:
+            details=json.loads(row['details_json'] or '{}')
+        except (TypeError,ValueError):
+            details={}
+        if task_id is not None and details.get('task_id')!=task_id:
+            continue
+        attempt_id=details.get('attempt_id')
+        if not isinstance(attempt_id,str) or not transient_tail_attempt_released(conn,run_id,attempt_id):
+            active.append(details)
+    return active
+
+
+def transient_tail_review_was_released(conn, run_id, task_id, chain_generation, page_number, cursor_digest):
+    rows=conn.execute('''SELECT details_json FROM run_events WHERE run_id=?
+        AND kind='transient_tail_review_started' AND json_valid(details_json)
+        AND json_extract(details_json,'$.task_id')=?
+        AND json_extract(details_json,'$.chain_generation')=?
+        AND json_extract(details_json,'$.page_number')=?
+        AND json_type(details_json,'$.cursor_hash') IS NOT NULL
+        AND json_extract(details_json,'$.cursor_hash') IS ?''',
+        (run_id,task_id,chain_generation,page_number,cursor_digest)).fetchall()
+    for row in rows:
+        try:
+            attempt_id=json.loads(row['details_json']).get('attempt_id')
+        except (TypeError,ValueError):
+            attempt_id=None
+        if isinstance(attempt_id,str) and transient_tail_attempt_released(conn,run_id,attempt_id):
+            return True
+    return False
+
+
 class Store:
     def __init__(self, db_path, migration_hook=None):
         self.merge_mode = 'realtime'
@@ -315,12 +408,16 @@ class Store:
                 result['diagnostic'] = json.loads(diagnostic[0])
         return result
 
-    def begin_attempt(self, task_id, attempt_id, request_category='search', recovery_continuation=False):
+    def begin_attempt(self, task_id, attempt_id, request_category='search', recovery_continuation=False,
+                      real_prior_attempts=None):
         """Persist a logical request before it can reach the network."""
         if not isinstance(attempt_id,str) or not attempt_id or len(attempt_id)>80:
             raise ValueError('attempt_id无效')
         if request_category not in ('search','login','refresh','other'):
             raise ValueError('request_category无效')
+        if (real_prior_attempts is not None and
+                (type(real_prior_attempts) is not int or real_prior_attempts < 0)):
+            raise ValueError('real_prior_attempts无效')
         with self.transaction():
             task=self.task(task_id)
             page_number=task['page_count']+1
@@ -335,6 +432,7 @@ class Store:
             attempt_number=self.conn.execute('''SELECT COALESCE(MAX(attempt_number),0)+1 FROM request_attempts
                 WHERE run_id=? AND task_id=? AND chain_generation=? AND page_number=?''',
                 (task['run_id'],task_id,task['chain_generation'],page_number)).fetchone()[0]
+            retry_reservation=(attempt_number>1 if real_prior_attempts is None else real_prior_attempts>0)
             self.conn.execute('''INSERT INTO request_attempts(attempt_id,run_id,task_id,page_number,chain_generation,
                 attempt_number,cursor_hash,request_category,started_at) VALUES(?,?,?,?,?,?,?,?,?)''',
                 (attempt_id,task['run_id'],task_id,page_number,task['chain_generation'],attempt_number,
@@ -348,7 +446,7 @@ class Store:
             if metrics:
                 category='probe_search_calls' if task['page_count']==0 else 'pagination_search_calls'
                 self.conn.execute('UPDATE request_metrics SET logical_search_calls=logical_search_calls+1,'+category+'='+category+'+1 WHERE run_id=?',(task['run_id'],))
-                if attempt_number>1:
+                if retry_reservation:
                     self.conn.execute('UPDATE request_metrics SET retry_attempts=COALESCE(retry_attempts,0)+1 WHERE run_id=?',(task['run_id'],))
         return dict(attempt_id=attempt_id,run_id=task['run_id'],task_id=task_id,page_number=page_number,
                     chain_generation=task['chain_generation'],attempt_number=attempt_number,
@@ -397,6 +495,37 @@ class Store:
             changed=self.conn.execute('UPDATE request_attempts SET '+','.join(assignments)+' WHERE attempt_id=?',values).rowcount
             if not changed:
                 raise ValueError('未知attempt_id')
+
+    def pause_attempt_before_http(self, attempt_id, **fields):
+        """Atomically finish a proven unsent search and return its request budget."""
+        required=('error_kind','exception_class','http_attempt_count','response_bytes','retry_count','disposition')
+        if any(name not in fields for name in required):
+            raise ValueError('请求前暂停字段缺失')
+        if (fields['error_kind']!='paused_by_user' or fields['exception_class']!='CollectorError' or
+                fields['http_attempt_count']!=0 or type(fields['http_attempt_count']) is not int or
+                fields['response_bytes']!=0 or type(fields['response_bytes']) is not int or
+                fields['disposition']!='paused_by_user' or
+                type(fields['retry_count']) is not int or fields['retry_count']<0):
+            raise ValueError('请求前暂停字段无效')
+        with self.transaction():
+            attempt=self.conn.execute('''SELECT run_id,task_id,page_number,request_category,outcome
+                FROM request_attempts WHERE attempt_id=?''',(attempt_id,)).fetchone()
+            if not attempt or attempt['request_category']!='search' or attempt['outcome']!='started':
+                raise ValueError('请求前暂停尝试身份无效')
+            self.update_attempt(attempt_id,'paused',**fields)
+            returned=self.conn.execute('''UPDATE runs SET search_requests=search_requests-1
+                WHERE run_id=? AND search_requests>0''',(attempt['run_id'],)).rowcount
+            if returned!=1:
+                raise ValueError('搜索请求预算预占不存在')
+            metrics=self.conn.execute('SELECT 1 FROM request_metrics WHERE run_id=?',(attempt['run_id'],)).fetchone()
+            if metrics:
+                category='probe_search_calls' if attempt['page_number']==1 else 'pagination_search_calls'
+                retry_delta=1 if fields['retry_count']>0 else 0
+                self.conn.execute('''UPDATE request_metrics SET
+                    logical_search_calls=MAX(0,COALESCE(logical_search_calls,0)-1),
+                    '''+category+'''=MAX(0,COALESCE('''+category+''',0)-1),
+                    retry_attempts=MAX(0,COALESCE(retry_attempts,0)-?) WHERE run_id=?''',
+                    (retry_delta,attempt['run_id']))
 
     def begin_access_wait(self, run_id, reason, deadline_utc=None, automatic_authorized=False,
                           task_id=None, attempt_id=None, attempt_number=1):

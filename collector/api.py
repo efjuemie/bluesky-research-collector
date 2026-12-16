@@ -549,6 +549,8 @@ class BlueskyAPI:
             self.guard.phase = 'sdk_decode'
             return self._fallback_search_response(exc)
         except CollectorError as exc:
+            if exc.kind == 'paused_by_user':
+                raise CollectorError('paused_by_user', self._diagnostic('paused_by_user', exception=exc)) from None
             if exc.diagnostic.get('stage') == 'local':
                 raise self.safe_error(exc, 'search') from None
             raise

@@ -5,7 +5,9 @@ import time
 
 from .parser import parse_time
 from .planner import normalize_config, preview_plan, split_window, positive, research_phase
-from .storage import cursor_hash, now, merge_status
+from .storage import (cursor_hash, now, merge_status, real_search_attempt_count,
+                      active_transient_tail_reviews, transient_tail_attempt_released,
+                      transient_tail_review_was_released)
 from .worker import (DEFAULT_RUN_POLICY, TRANSIENT_TAIL_FAILURES,
                      TRANSIENT_TAIL_REVIEW_LIMIT_PER_RUN, collect_task,
                      normalize_run_policy, transient_tail_page_eligible)
@@ -128,14 +130,11 @@ def _circuit_resume_eligibility(conn, run_id, leaves=None):
             task_id=None
         if isinstance(task_id,int) and not isinstance(task_id,bool):
             reviewed.add(task_id)
+    active_tail_reviews=active_transient_tail_reviews(conn,run_id)
     transient_reviewed=set()
-    transient_review_count=0
-    for row in conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='transient_tail_review_started' ORDER BY event_id",(run_id,)):
-        transient_review_count+=1
-        try:
-            task_id=json.loads(row['details_json'] or '{}').get('task_id')
-        except (TypeError,ValueError):
-            task_id=None
+    transient_review_count=len(active_tail_reviews)
+    for details in active_tail_reviews:
+        task_id=details.get('task_id')
         if isinstance(task_id,int) and not isinstance(task_id,bool):
             transient_reviewed.add(task_id)
     structural_candidates=[]
@@ -143,9 +142,8 @@ def _circuit_resume_eligibility(conn, run_id, leaves=None):
     for task in leaves:
         if task['state']!='window_deferred':
             continue
-        attempts=conn.execute('''SELECT COUNT(*) FROM request_attempts WHERE run_id=? AND task_id=?
-            AND chain_generation=? AND page_number=?''',
-            (run_id,task['task_id'],task.get('chain_generation',0),task['page_count']+1)).fetchone()[0]
+        attempts=real_search_attempt_count(conn,run_id,task['task_id'],
+            task.get('chain_generation',0),task['page_count']+1)
         if task['reason'] in STRUCTURE_FAILURES:
             if task['task_id'] not in reviewed and attempts < policy['max_search_attempts']:
                 structural_candidates.append(task['task_id'])
@@ -238,7 +236,7 @@ def snapshot(store_or_connection, run_id, exact=True):
         current['cursor_hash']=cursor_hash(cursor)
     resume_eligibility=_circuit_resume_eligibility(conn,run_id,leaves)
     local_streak,structure_streak=_failure_streaks(conn,run_id)
-    transient_tail_used=conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='transient_tail_review_started'",(run_id,)).fetchone()[0]
+    transient_tail_used=len(active_transient_tail_reviews(conn,run_id))
     last_resume=conn.execute("SELECT event_id,kind,created_at,details_json FROM run_events WHERE run_id=? AND kind IN ('circuit_breaker_resumed','unresolved_windows_resumed') ORDER BY event_id DESC LIMIT 1",(run_id,)).fetchone()
     last_resume_details={}
     if last_resume:
@@ -355,11 +353,8 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=None,
         if isinstance(task_id,int) and not isinstance(task_id,bool):
             tail_reviewed.add(str(task_id))
     transient_tail_reviewed=set()
-    for row in store.conn.execute("SELECT details_json FROM run_events WHERE run_id=? AND kind='transient_tail_review_started'",(run_id,)):
-        try:
-            task_id=json.loads(row['details_json'] or '{}').get('task_id')
-        except (TypeError,ValueError):
-            task_id=None
+    for details in active_transient_tail_reviews(store.conn,run_id):
+        task_id=details.get('task_id')
         if isinstance(task_id,int) and not isinstance(task_id,bool):
             transient_tail_reviewed.add(task_id)
     started, base_active = clock(), control['active_seconds']
@@ -428,19 +423,27 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=None,
         with store.conn:
             store.conn.execute('INSERT INTO run_events(run_id,kind,created_at,details_json) VALUES(?,?,?,?)',
                                (run_id,kind,now(),json.dumps(details,sort_keys=True)))
-    def transient_tail_was_started(task_id, generation, page_number):
-        return bool(store.conn.execute("""SELECT 1 FROM run_events WHERE run_id=?
+    def transient_tail_outcome(task_id, generation, page_number):
+        row=store.conn.execute("""SELECT details_json FROM run_events WHERE run_id=?
             AND kind='transient_tail_review_started' AND json_valid(details_json)
             AND json_extract(details_json,'$.task_id')=?
             AND json_extract(details_json,'$.chain_generation')=?
-            AND json_extract(details_json,'$.page_number')=? LIMIT 1""",
-            (run_id,task_id,generation,page_number)).fetchone())
+            AND json_extract(details_json,'$.page_number')=? ORDER BY event_id DESC LIMIT 1""",
+            (run_id,task_id,generation,page_number)).fetchone()
+        if not row:
+            return 'not_started'
+        try:
+            attempt_id=json.loads(row['details_json'] or '{}').get('attempt_id')
+        except (TypeError,ValueError):
+            attempt_id=None
+        if isinstance(attempt_id,str) and transient_tail_attempt_released(store.conn,run_id,attempt_id):
+            return 'not_sent'
+        return 'attempted'
     def failure_streaks():
         return _failure_streaks(store.conn,run_id)
     def page_attempt_count(task):
-        return store.conn.execute('''SELECT COUNT(*) FROM request_attempts
-            WHERE run_id=? AND task_id=? AND chain_generation=? AND page_number=?''',
-            (run_id,task['task_id'],task.get('chain_generation',0),task['page_count']+1)).fetchone()[0]
+        return real_search_attempt_count(store.conn,run_id,task['task_id'],
+            task.get('chain_generation',0),task['page_count']+1)
     def tail_budget_skipped(task, reason):
         store.set_state(task['task_id'],'window_deferred',reason)
         event('deferred_tail_review_skipped_budget',task['task_id'],reason,'budget')
@@ -549,11 +552,18 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=None,
                 task = next((t for t in leaves if needs_work(t)), None)
             controlled_transient_tail=False
             controlled_tail_identity=None
+            if (task is not None and explicit_transient_tail_round and
+                    policy['max_search_attempts'] in (3,4) and task['state']=='partial' and
+                    task['reason']=='paused_by_user' and transient_tail_page_eligible(store.conn,task) and
+                    transient_tail_review_was_released(store.conn,run_id,task['task_id'],
+                        task.get('chain_generation',0),task['page_count']+1,cursor_hash(task.get('cursor')))):
+                controlled_transient_tail=True
+                controlled_tail_identity=(task['task_id'],task.get('chain_generation',0),task['page_count']+1)
             if task is None:
                 tail_task=next((t for t in leaves if t['state']=='window_deferred' and
                                 t['reason'] in STRUCTURE_FAILURES and str(t['task_id']) not in tail_reviewed),None)
                 if tail_task is None and explicit_transient_tail_round and policy['max_search_attempts'] in (3,4):
-                    tail_used=store.conn.execute("SELECT COUNT(*) FROM run_events WHERE run_id=? AND kind='transient_tail_review_started'",(run_id,)).fetchone()[0]
+                    tail_used=len(active_transient_tail_reviews(store.conn,run_id))
                     if tail_used < TRANSIENT_TAIL_REVIEW_LIMIT_PER_RUN:
                         tail_task=next((t for t in leaves if t['state']=='window_deferred' and
                             t['reason'] in TRANSIENT_TAIL_FAILURES | {'search_attempt_limit_requires_review'} and
@@ -602,11 +612,11 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=None,
                              allow_transient_tail=controlled_transient_tail)
                 task = dict(store.task(task['task_id']), **{k: task[k] for k in ('depth','local_date','parent_task_id','initial_minutes')})
                 if controlled_transient_tail:
-                    started_tail=transient_tail_was_started(*controlled_tail_identity)
+                    tail_outcome=transient_tail_outcome(*controlled_tail_identity)
                     event('transient_tail_review_finished',task['task_id'],task['reason'],
-                          'attempted' if started_tail else 'not_started')
+                          tail_outcome)
                     controlled_transient_tail=False
-                    if not started_tail:
+                    if tail_outcome!='attempted':
                         checkpoint()
                         continue
             if task['state'] in ('failed','paused_access'):
@@ -669,11 +679,11 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=None,
                                       max_pages=1 if controlled_transient_tail else None,
                                       allow_transient_tail=controlled_transient_tail)
                 if controlled_transient_tail:
-                    started_tail=transient_tail_was_started(*controlled_tail_identity)
+                    tail_outcome=transient_tail_outcome(*controlled_tail_identity)
                     event('transient_tail_review_finished',task['task_id'],result['reason'],
-                          'attempted' if started_tail else 'not_started')
+                          tail_outcome)
                     controlled_transient_tail=False
-                    if not started_tail:
+                    if tail_outcome!='attempted':
                         checkpoint()
                         continue
                 wait_continuation=result.pop('_recovery_continuation',None)
@@ -727,7 +737,8 @@ def run_collection(store, api, run_id, should_stop=lambda:False, on_update=None,
                     event('window_processed',task['task_id'],result.get('reason'))
                 if stopped() and result['state'] not in VERIFIED:
                     reason = budget_reason()
-                    store.set_state(task['task_id'], 'paused_budget' if reason else 'paused_manual', reason)
+                    if result.get('reason') != 'paused_by_user':
+                        store.set_state(task['task_id'], 'paused_budget' if reason else 'paused_manual', reason)
                     return finish('paused_budget' if reason else 'paused_manual', reason or 'user_requested')
             checkpoint()
     except (sqlite3.Error,OSError):

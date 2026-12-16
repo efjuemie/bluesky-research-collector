@@ -168,6 +168,36 @@ def safe_diagnostic(kind, stage='local', status=None, code=None, request=None, u
     return result
 
 
+def is_pause_before_http_diagnostic(diagnostic):
+    """Recognize the exact gate stop that happens before any HTTP request."""
+    if not isinstance(diagnostic, dict):
+        return False
+    if (diagnostic.get('exception_class') != 'CollectorError' or
+            diagnostic.get('phase') != 'http_before' or
+            diagnostic.get('http_status') is not None or
+            type(diagnostic.get('http_attempt_count')) is not int or
+            diagnostic.get('http_attempt_count') != 0 or
+            type(diagnostic.get('search_http_attempt_count')) is not int or
+            diagnostic.get('search_http_attempt_count') != 0):
+        return False
+    if 'response_bytes' in diagnostic and (
+            type(diagnostic['response_bytes']) is not int or diagnostic['response_bytes'] != 0):
+        return False
+    frames = diagnostic.get('frames')
+    if not isinstance(frames, list) or not frames:
+        return False
+    matched = False
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        if frame.get('module') != 'collector.api' or frame.get('function') != 'before':
+            continue
+        if 'line' in frame and (type(frame['line']) is not int or frame['line'] <= 0):
+            return False
+        matched = True
+    return matched
+
+
 def offline_diagnose(root):
     """No secrets opened, no login, no lock mutation, no network."""
     from .auth import credential_status, read_private
